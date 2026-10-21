@@ -1,4 +1,4 @@
-"""Action-prior inpainting for the original FastWAM flow sampler."""
+"""Action-prior projection and VJP guidance for FastWAM's decreasing-sigma sampler."""
 
 import torch
 
@@ -6,8 +6,8 @@ import torch
 class ActionPriorInpainting:
     """Anchor to the same initial noise: x_sigma = (1-sigma)*prior + sigma*noise.
 
-    Update weights are per horizon position: 0 freezes, 1 leaves the native
-    update unchanged, and intermediate values softly constrain each step.
+    Update weights are per horizon position: 0 fully constrains, 1 is free.
+    Projection keeps zero-weight endpoints exact; VJP guidance is soft instead.
     """
 
     def __init__(self, prior, update_weights, noise):
@@ -31,3 +31,24 @@ class ActionPriorInpainting:
         mixed = torch.lerp(anchor, sample.float(), self.weights).to(sample.dtype)
         mixed = torch.where(self.weights == 0, anchor.to(sample.dtype), mixed)
         return torch.where(self.weights == 1, sample, mixed)
+
+    def guided_velocity(self, sample, sigma, denoise, max_guidance_weight, *, vjp=None):
+        """VJP through the clean estimate, not an identity-Jacobian correction.
+
+        Based on Physical Intelligence's realtime_action algorithm:
+        https://github.com/Physical-Intelligence/real-time-chunking-kinetix/blob/main/src/model.py
+        FastWAM uses sigma=1-t and v_sigma=-v_t, so guidance subtracts from velocity.
+        """
+        sigma = sigma.float()
+        if vjp is not None:
+            velocity, correction = vjp(sample, sigma, self.prior, self.weights)
+        else:
+            with torch.enable_grad():
+                x = sample.detach().float().requires_grad_(True)
+                velocity = denoise(x.to(sample.dtype))
+                clean = x - sigma * velocity.float()
+                residual = (self.prior - clean) * (1 - self.weights)
+                correction = torch.autograd.grad(clean, x, grad_outputs=residual.detach())[0]
+        strength = ((sigma.square() + (1 - sigma).square()) /
+                    (sigma * (1 - sigma)).clamp_min(1e-8)).clamp(max=max_guidance_weight)
+        return (velocity.detach().float() - strength * correction).to(sample.dtype).detach()

@@ -48,7 +48,7 @@ class FastWAMBackend(Backend):
     name = "fastwam"
 
     def __init__(self, policy, *, warmup_sample=None, warmup_steps=0, rtc=None,
-                 time_align_actions=False):
+                 rtc_mode="inpaint", rtc_max_guidance_weight=10.0, time_align_actions=False):
         self.policy = policy
         self.camera_shapes = {
             "camera_" + meta["key"]: tuple(meta["raw_shape"][1:]) + (3,)
@@ -58,6 +58,8 @@ class FastWAMBackend(Backend):
         self.horizon = int(policy.cfg.data.train.num_frames) - 1
         self.warmup_sample, self.warmup_steps = warmup_sample, warmup_steps
         self.rtc = rtc
+        self.rtc_mode = rtc_mode
+        self.rtc_max_guidance_weight = rtc_max_guidance_weight
         self.time_align_actions = time_align_actions
 
     def warmup(self):
@@ -77,6 +79,8 @@ class FastWAMBackend(Backend):
                 rtc_inputs = dict(
                     action_prior=np.asarray(result["actions"], dtype=np.float32),
                     action_update_weights=np.linspace(0, 1, self.horizon, dtype=np.float32),
+                    rtc_mode=self.rtc_mode,
+                    rtc_max_guidance_weight=self.rtc_max_guidance_weight,
                 )
         if self.rtc is not None and timings:
             self.rtc.delay_ns = float(np.mean(timings))
@@ -114,7 +118,8 @@ class FastWAMBackend(Backend):
                 }})
             prior, weights, execution = prepared
             if prior is not None:
-                rtc_inputs = dict(action_prior=prior, action_update_weights=weights)
+                rtc_inputs = dict(action_prior=prior, action_update_weights=weights, rtc_mode=self.rtc_mode,
+                                  rtc_max_guidance_weight=self.rtc_max_guidance_weight)
         elif self.time_align_actions and not observation.metadata.get("execution_restart"):
             # Only label the full prediction; the caller crops and executor resamples it.
             execution = {"action_origin_timestamp_ns": int(observation.timestamp)}
@@ -130,6 +135,8 @@ class FastWAMBackend(Backend):
             log_data={"checkpoint_step": result["checkpoint_step"],
                       "denoising_steps": self.policy.steps,
                       "rtc": {"enabled": self.rtc is not None, "used": bool(rtc_inputs),
+                              "mode": self.rtc_mode,
+                              "max_guidance_weight": self.rtc_max_guidance_weight,
                               "frozen_steps": execution.get("action_window_start", 0) if execution else 0}},
         )
 
@@ -164,7 +171,8 @@ def create_backend(args):
         max_lateness_ms=args.rtc_max_lateness_ms,
     ) if args.rtc_source == "executor" else None
     return FastWAMBackend(policy, warmup_sample=args.warmup_sample,
-                          warmup_steps=args.warmup_steps, rtc=rtc,
+                          warmup_steps=args.warmup_steps, rtc=rtc, rtc_mode=args.rtc_mode,
+                          rtc_max_guidance_weight=args.rtc_max_guidance_weight,
                           time_align_actions=args.time_align_actions)
 
 
@@ -186,6 +194,10 @@ def parse_args(argv=None):
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--warmup-sample", type=Path, help="Recorded RGB/state/prompt NPZ, never executed")
     parser.add_argument("--rtc-source", choices=("none", "executor"), default="none")
+    parser.add_argument("--rtc-mode", choices=("inpaint", "clean", "guided"), default="inpaint",
+                        help="inpaint: noisy-prior projection; clean: weighted velocity; guided: action-input VJP")
+    parser.add_argument("--rtc-max-guidance-weight", type=float, default=10.0,
+                        help="Guided RTC correction cap; 0 disables guidance (default: 10)")
     parser.add_argument("--time-align-actions", action="store_true",
                         help="Non-RTC: timestamp actions from the observation, except the first execution window")
     parser.add_argument("--rtc-margin-ms", type=float, default=10)
@@ -198,6 +210,10 @@ def parse_args(argv=None):
         parser.error("denoising-steps and torch-num-threads must be positive")
     if args.warmup_steps < 0 or (args.warmup_steps and args.warmup_sample is None):
         parser.error("positive warmup-steps requires --warmup-sample")
+    if not math.isfinite(args.rtc_max_guidance_weight) or args.rtc_max_guidance_weight < 0:
+        parser.error("rtc-max-guidance-weight must be finite and nonnegative")
+    if args.rtc_mode == "guided" and args.compile_action_infer:
+        parser.error("guided RTC requires compile-action-infer disabled")
     if args.rtc_ramp_steps < 0 or any(not math.isfinite(value) or value < 0 for value in (
         args.rtc_margin_ms, args.rtc_ramp_rate, args.rtc_max_lateness_ms,
     )):

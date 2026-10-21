@@ -231,7 +231,8 @@ would change frozen absolute targets. Normal training/state processing is unchan
 This inverse codec is not a robot safety clamp; actuator limits remain separate.
 
 In the original FastWAM action sampler, sigma decreases from one to zero and
-velocity is `noise - clean_action`. With the same initial Gaussian noise `eps`:
+velocity is `noise - clean_action`. The default `--rtc-mode inpaint` uses the
+same initial Gaussian noise `eps`:
 
 ```text
 anchor_next = (1 - sigma_next) * normalized_prior + sigma_next * eps
@@ -239,11 +240,50 @@ proposal = native_scheduler.step(velocity, native_delta, latent)
 latent_next = (1 - update_weight) * anchor_next + update_weight * proposal
 ```
 
-Every denoising step applies the constraint, not just the final decoded result.
+Alternatively, `--rtc-mode clean` uses an N1.7-style warm start: initialize all
+positions with weight below one from the clean normalized prior, leave free
+positions as noise, and multiply each predicted velocity by its update weight.
+It does not re-noise or project onto the prior after each step; the original
+noise schedule and model timesteps are unchanged. These modes are OpenArm
+inference adaptations, not training changes.
+
+`--rtc-mode guided` instead applies the VJP-guided correction from
+[Physical Intelligence's reference](https://github.com/Physical-Intelligence/real-time-chunking-kinetix/blob/main/src/model.py).
+With FastWAM's decreasing noise time `sigma` and velocity `v = noise - clean`:
+
+```text
+clean_estimate = x - sigma * v(x)
+residual = (normalized_prior - clean_estimate) * (1 - update_weight)
+correction = J(clean_estimate, x).T @ stop_gradient(residual)
+gain = min((sigma**2 + (1-sigma)**2) / (sigma*(1-sigma)), max_guidance_weight)
+guided_velocity = v - gain * correction
+```
+
+The gain is capped at the endpoints too. `--rtc-max-guidance-weight` defaults to
+10; zero disables guidance. Input gradients are enabled **before** the denoiser
+forward, so this includes the denoiser Jacobian and can affect unconstrained tail
+positions through attention coupling. It is not an identity-Jacobian shortcut.
+Video/VAE/context preparation and cached video K/V remain outside autograd; only
+the current action denoising step is differentiated. Model parameter gradients
+are not accumulated, and each step releases its graph.
+
+Guided mode uses the existing prefix/ramp layout, with consistency weights
+`1 - update_weight`; this retains our zero-update first ramp point. It is a soft
+constraint: neither intermediate nor final prefix values are forcibly copied
+from the prior. Existing `inpaint` and `clean` keep their exact frozen endpoints.
+Keep `compile-action-infer: false` for guided mode; the current compiled/CUDA-graph
+path is not supported for VJP. Use `torch.no_grad()`, not an outer
+`torch.inference_mode()`, when calling guided sampling directly.
+
+Every denoising step applies the selected constraint, not just the final decoded result.
 Weights are zero in the frozen prefix, start at zero at takeover and ramp to the
 free region's weight one. `rtc-ramp-rate: 0` is linear; positive rates use a
-normalized exponential. Frozen endpoints are retained in FP32. This is inference
-time inpainting, not training-time RTC or proof of the paper's guided-RTC quality.
+normalized exponential. Inpaint/clean frozen endpoints are retained in FP32.
+These are inference-time adaptations, not training-time RTC or a guarantee of
+physical continuity or task success. Guided VJP adds backward-pass latency, which
+must be measured along with the available action horizon before robot use.
+The socket smoke helper accepts `--rtc --rtc-mode guided`; it reports prefix
+error without applying the hard-freeze equality assertion used by the other modes.
 The current adapter supports the original FastWAM only, not overridden Joint/IDM
 samplers. Ordinary no-prior sampling and its RNG sequence are unchanged.
 

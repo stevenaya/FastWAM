@@ -22,7 +22,10 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--model-base-path", type=Path, required=True)
     parser.add_argument("--text-cache-dir", type=Path, required=True)
+    parser.add_argument("--torch-num-threads", type=int, default=4)
     parser.add_argument("--rtc", action="store_true", help="Also verify a simulated executor handoff")
+    parser.add_argument("--rtc-mode", choices=("inpaint", "clean", "guided"), default="inpaint")
+    parser.add_argument("--rtc-max-guidance-weight", type=float, default=10.0)
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=False)
     root = Path(__file__).resolve().parents[1]
@@ -52,9 +55,11 @@ def main():
                    "--run-dir", str(args.run_dir), "--checkpoint", str(args.checkpoint),
                    "--model-base-path", str(args.model_base_path), "--text-cache-dir", str(args.text_cache_dir),
                    "--socket-path", address, "--local-server", "--seed", "42",
+                   "--torch-num-threads", str(args.torch_num_threads),
                    "--warmup-steps", "4", "--warmup-sample", str(args.sample)]
         if args.rtc:
-            command += ["--rtc-source", "executor"]
+            command += ["--rtc-source", "executor", "--rtc-mode", args.rtc_mode,
+                        "--rtc-max-guidance-weight", str(args.rtc_max_guidance_weight)]
         with (args.output_dir / "server.log").open("w") as log:
             process = subprocess.Popen(command, cwd=root, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             try:
@@ -110,14 +115,16 @@ def main():
                             # Same origin and action interval: the frozen prefix must decode back to the plan.
                             rtc_error = float(np.max(np.abs(np.asarray(timed["positions"])[:frozen] -
                                                            np.asarray(plan["positions"])[:frozen])))
-                            assert rtc_error < 1e-5, rtc_error
+                            if args.rtc_mode != "guided":
+                                assert rtc_error < 1e-5, rtc_error
                         reset = infer(4, reset_reason="trial", restart_execution=True)
                         if args.rtc:
                             assert reset["execution"]["based_on_chunk_id"] == ""
                         report = {"checkpoint": str(args.checkpoint), "cuda_visible_devices": os.getenv("CUDA_VISIBLE_DEVICES"),
                                   "action_shape": [32, 16], "repeat_max_abs_diff": difference,
                                   "policy_ms": [r["timing"]["policy_ms"] for r in responses],
-                                  "rtc": args.rtc, "rtc_frozen_max_abs_diff": rtc_error,
+                                  "rtc": args.rtc, "rtc_mode": args.rtc_mode if args.rtc else None,
+                                  "rtc_frozen_max_abs_diff": rtc_error,
                                   "ping": True, "shm_release": True, "reset": True,
                                   "robot_connected": False}
                         (args.output_dir / "responses.json").write_text(json.dumps(responses) + "\n")

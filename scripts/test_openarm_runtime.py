@@ -223,13 +223,16 @@ class BackendTest(unittest.TestCase):
             path = Path(temp) / "sample.npz"
             np.savez(path, state=self.obs.qpos[0], prompt="task")
             rtc = ExecutionRTC(32)
-            backend = FastWAMBackend(self.policy, warmup_steps=2, warmup_sample=path, rtc=rtc)
+            backend = FastWAMBackend(self.policy, warmup_steps=2, warmup_sample=path, rtc=rtc,
+                                      rtc_mode="guided", rtc_max_guidance_weight=3.)
             backend.warmup()
         self.assertGreater(rtc.delay_ns, 0)
         self.assertIsNone(rtc.plan)
         self.assertEqual(len(self.policy.observations), 2)
         self.assertEqual(self.policy.priors[0], {})
         self.assertEqual(self.policy.priors[1]["action_prior"].shape, (32, 16))
+        self.assertEqual(self.policy.priors[1]["rtc_mode"], "guided")
+        self.assertEqual(self.policy.priors[1]["rtc_max_guidance_weight"], 3.)
         np.testing.assert_array_equal(
             self.policy.priors[1]["action_update_weights"], np.linspace(0, 1, 32, dtype=np.float32)
         )
@@ -238,8 +241,12 @@ class BackendTest(unittest.TestCase):
         required = ["--run-dir", "/tmp/run", "--checkpoint", "/tmp/step.pt"]
         self.assertFalse(parse_args(required).time_align_actions)
         self.assertTrue(parse_args([*required, "--time-align-actions"]).time_align_actions)
+        guided = parse_args([*required, "--rtc-mode", "guided", "--rtc-max-guidance-weight", "3"])
+        self.assertEqual((guided.rtc_mode, guided.rtc_max_guidance_weight), ("guided", 3.))
         for extra in (["--denoising-steps", "0"], ["--warmup-steps", "1"],
                       ["--rtc-ramp-steps", "-1"], ["--rtc-margin-ms", "nan"],
+                      ["--rtc-max-guidance-weight", "-1"], ["--rtc-max-guidance-weight", "nan"],
+                      ["--rtc-mode", "guided", "--compile-action-infer"],
                       ["--action-window-size", "0"], ["--arrow-memory-map"]):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parse_args(["--run-dir", "/tmp/run", "--checkpoint", "/tmp/step.pt", *extra])

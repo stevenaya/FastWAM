@@ -96,6 +96,22 @@ def policy(model):
 
 
 class RTCSamplerTests(unittest.TestCase):
+    def test_external_vjp_keeps_sampling_math_without_torch_backward(self):
+        model = TinyFastWAM()
+        prior, weights = torch.randn(HORIZON, 16), torch.linspace(0, 1, HORIZON)
+        expected = sample(model, action_prior=prior, action_update_weights=weights, rtc_mode="guided")
+        calls = []
+        def vjp(*, latents_action, timestep_action, sigma, prior, weights, **kwargs):
+            v = velocity(latents_action, timestep_action)
+            clean = latents_action - sigma * v
+            calls.append(sigma)
+            return v, (prior-clean)*(1-weights)*(1-sigma*.25)
+        model._action_vjp_with_video_cache = vjp
+        with patch("torch.autograd.grad", side_effect=AssertionError("Unexpected Torch backward")):
+            actual = sample(model, action_prior=prior, action_update_weights=weights, rtc_mode="guided")
+        torch.testing.assert_close(actual, expected)
+        self.assertEqual(len(calls), 4)
+
     def test_projection_weights_form_a_continuous_ramp(self):
         prior = torch.full((HORIZON, 16), -2.)
         noise = torch.full((1, HORIZON, 16), 1.)
@@ -121,11 +137,65 @@ class RTCSamplerTests(unittest.TestCase):
                         x = scheduler.step(velocity(x, timestep.unsqueeze(0)), delta, x)
                     expected_rng = torch.get_rng_state()
                     for rtc in ({}, {"action_prior": torch.full((HORIZON, 16), 19.3),
-                                     "action_update_weights": torch.ones(HORIZON)}):
+                                     "action_update_weights": torch.ones(HORIZON)},
+                                {"action_prior": torch.ones(HORIZON, 16), "rtc_mode": "guided",
+                                 "action_update_weights": torch.ones(HORIZON)},
+                                {"action_prior": torch.ones(HORIZON, 16), "rtc_mode": "guided",
+                                 "rtc_max_guidance_weight": 0}):
                         torch.manual_seed(123)
                         output = sample(TinyFastWAM(dtype), seed=seed, **rtc)
                         self.assertTrue(torch.equal(output, x[0].float()))
                         self.assertTrue(torch.equal(torch.get_rng_state(), expected_rng))
+
+    def test_guided_vjp_includes_denoiser_jacobian_and_cross_token_correction(self):
+        matrix = torch.nn.Parameter(torch.tensor([[.2, .3], [-.4, .1]]))
+        x = torch.tensor([[[.4], [-.2]]])
+        prior = torch.tensor([[1.], [0.]])
+        rtc = ActionPriorInpainting(prior, torch.tensor([0., 1.]), torch.zeros_like(x))
+        sigma = torch.tensor(.4)
+        denoise = lambda value: (value.squeeze(-1) @ matrix.T).unsqueeze(-1)
+        actual = rtc.guided_velocity(x, sigma, denoise, 10.)
+        jacobian = torch.eye(2) - sigma * matrix.detach()
+        base = denoise(x).detach().reshape(2)
+        clean = x.reshape(2) - sigma * base
+        residual = (prior.reshape(2) - clean) * torch.tensor([1., 0.])
+        correction = jacobian.T @ residual
+        gain = (sigma**2 + (1-sigma)**2) / (sigma * (1-sigma))
+        torch.testing.assert_close(actual.reshape(2), base - gain * correction)
+        self.assertNotEqual(float(actual[0, 1, 0]), float(base[1]))
+        self.assertIsNone(matrix.grad)
+        self.assertFalse(actual.requires_grad)
+
+    def test_guided_negative_time_step_moves_toward_prior_without_hard_copy(self):
+        prior = torch.full((HORIZON, 16), .7)
+        for dtype in (torch.float32, torch.bfloat16):
+            model = TinyFastWAM(dtype)
+            model.predict_velocity = lambda x, t: torch.zeros_like(x)
+            result = sample(model, action_prior=prior, rtc_mode="guided", rtc_max_guidance_weight=1.)
+            initial = model.seen[0]["latents_action"][0].float()
+            self.assertLess(float((result-prior).norm()), float((initial-prior).norm()))
+            self.assertFalse(torch.equal(result, prior))
+            self.assertTrue(torch.isfinite(result).all())
+            self.assertTrue(all(call["latents_action"].requires_grad for call in model.seen))
+            self.assertFalse(result.requires_grad)
+
+    def test_guided_gain_is_finite_at_schedule_endpoints(self):
+        x = torch.ones(1, HORIZON, 16)
+        rtc = ActionPriorInpainting(torch.zeros_like(x), None, x)
+        for sigma in (0., 1.):
+            result = rtc.guided_velocity(x, torch.tensor(sigma), torch.zeros_like, 3.)
+            torch.testing.assert_close(result, torch.full_like(x, 3.))
+
+    def test_clean_mode_preserves_existing_warm_start_behavior(self):
+        prior = torch.full((HORIZON, 16), .1234567)
+        weights = torch.tensor([0., 0., .2, .7, 1.])
+        for dtype in (torch.float32, torch.bfloat16):
+            model = TinyFastWAM(dtype)
+            result = sample(model, action_prior=prior, action_update_weights=weights, rtc_mode="clean")
+            torch.testing.assert_close(model.seen[0]["latents_action"][0, :4], prior[:4].to(dtype))
+            self.assertTrue(torch.equal(result[:2], prior[:2]))
+            baseline = sample(TinyFastWAM(dtype))
+            self.assertTrue(torch.equal(result[-1], baseline[-1]))
 
     def test_frozen_prefix_is_anchored_at_every_sigma_and_exact_endpoint(self):
         prior = torch.linspace(-12.73, 9.23, HORIZON * 16).reshape(HORIZON, 16)
@@ -204,9 +274,15 @@ class RTCSamplerTests(unittest.TestCase):
             {"action_prior": torch.zeros(HORIZON, 16), "action_update_weights": [-.1] * HORIZON},
             {"action_prior": torch.zeros(HORIZON, 16), "action_update_weights": [1.1] * HORIZON},
             {"action_prior": torch.zeros(HORIZON, 16), "action_update_weights": [float("nan")] * HORIZON},
+            {"rtc_mode": "invalid"},
+            {"rtc_mode": "guided", "compile_action_infer": True},
+            {"rtc_max_guidance_weight": -1},
+            {"rtc_max_guidance_weight": float("nan")},
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 sample(TinyFastWAM(), **kwargs)
+        with torch.inference_mode(), self.assertRaisesRegex(ValueError, "autograd-capable"):
+            sample(TinyFastWAM(), action_prior=torch.zeros(HORIZON, 16), rtc_mode="guided")
 
 
 class RTCCodecPolicyTests(unittest.TestCase):
@@ -246,6 +322,16 @@ class RTCCodecPolicyTests(unittest.TestCase):
             policy(model).predict({"state": np.zeros(16, np.float32), "prompt": "pillow"})
         self.assertNotIn("action_prior", self.kwargs)
         self.assertNotIn("action_update_weights", self.kwargs)
+
+    def test_policy_guided_mode_opens_only_input_gradients(self):
+        model = TinyFastWAM(torch.bfloat16)
+        instance = policy(model)
+        with patch("scripts.serve_openarm.pack_cameras", return_value=torch.zeros(3, 16, 16)):
+            result = instance.predict({"state": np.zeros(16), "prompt": "pillow"},
+                                      action_prior=np.zeros((HORIZON, 16)),
+                                      rtc_mode="guided", rtc_max_guidance_weight=1.)
+        self.assertTrue(np.isfinite(result["actions"]).all())
+        self.assertTrue(model.seen[0]["latents_action"].requires_grad)
 
     def capture(self, kwargs):
         self.kwargs = kwargs

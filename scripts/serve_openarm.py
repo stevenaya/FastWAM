@@ -42,11 +42,14 @@ class OpenArmPolicy:
         self.seed = seed
         self.contexts = {}
 
-    @torch.inference_mode()
-    def predict(self, observation, *, action_prior=None, action_update_weights=None):
-        """Predict absolute actions, optionally inpainting an absolute [H,16] RTC prior.
+    @torch.no_grad()
+    def predict(self, observation, *, action_prior=None, action_update_weights=None, rtc_mode="inpaint",
+                rtc_max_guidance_weight=10.0):
+        """Predict absolute actions with an optional absolute [H,16] RTC prior.
 
         Weights [H] mean 0=frozen and 1=free; omitted weights freeze the full prior.
+        Modes: inpaint projects; clean warm-starts; guided computes action-input VJPs.
+        Guided prefix weights are soft constraints, not exact frozen endpoints.
         Only the original FastWAM sampler supports this contract.
         """
         started = time.perf_counter()
@@ -66,7 +69,8 @@ class OpenArmPolicy:
             if prior.shape != (horizon, 16) or not torch.isfinite(prior).all():
                 raise ValueError(f"action_prior must be finite [{horizon},16] absolute actions")
             rtc_kwargs = {"action_prior": encode_actions(prior, state, self.processor),
-                          "action_update_weights": action_update_weights}
+                          "action_update_weights": action_update_weights, "rtc_mode": rtc_mode,
+                          "rtc_max_guidance_weight": rtc_max_guidance_weight}
         prompt = DEFAULT_PROMPT.format(task=str(np.asarray(observation["prompt"]).item()))
         if prompt not in self.contexts:
             hashed = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
@@ -133,7 +137,9 @@ def main():
                     raise ValueError("Expected an NPZ body of at most 32 MiB")
                 with np.load(io.BytesIO(self.rfile.read(length)), allow_pickle=False) as obs:
                     result = policy.predict(obs, action_prior=obs.get("action_prior"),
-                                            action_update_weights=obs.get("action_update_weights"))
+                                            action_update_weights=obs.get("action_update_weights"),
+                                            rtc_mode=str(obs.get("rtc_mode", "inpaint")),
+                                            rtc_max_guidance_weight=float(obs.get("rtc_max_guidance_weight", 10.0)))
             except (ValueError, KeyError, FileNotFoundError) as exc:
                 return self.reply(400, {"error": str(exc)})
             self.reply(200, result)

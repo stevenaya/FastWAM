@@ -1,4 +1,5 @@
 from typing import Any, Optional, Sequence, Union
+import math
 
 import torch
 import torch.nn as nn
@@ -994,10 +995,18 @@ class FastWAM(torch.nn.Module):
         compile_action_infer: bool = False,
         action_prior: Optional[torch.Tensor] = None,
         action_update_weights: Optional[torch.Tensor] = None,
+        rtc_mode: str = "inpaint",
+        rtc_max_guidance_weight: float = 10.0,
     ) -> dict[str, Any]:
         """Sample actions; optional normalized RTC prior uses 0=frozen, 1=free weights."""
         if action_prior is None and action_update_weights is not None:
             raise ValueError("action_update_weights requires action_prior")
+        if rtc_mode not in ("inpaint", "clean", "guided"):
+            raise ValueError("rtc_mode must be 'inpaint', 'clean' or 'guided'")
+        if not math.isfinite(rtc_max_guidance_weight) or rtc_max_guidance_weight < 0:
+            raise ValueError("rtc_max_guidance_weight must be finite and nonnegative")
+        if rtc_mode == "guided" and compile_action_infer:
+            raise ValueError("guided RTC requires compile_action_infer=False")
         self.eval()
         if str(getattr(self.video_expert, "video_attention_mask_mode", "")) != "first_frame_causal":
             raise ValueError(
@@ -1041,6 +1050,15 @@ class FastWAM(torch.nn.Module):
             from .rtc import ActionPriorInpainting
 
             rtc = ActionPriorInpainting(action_prior, action_update_weights, latents_action)
+            if rtc_mode == "clean":
+                # N1.7-style warm start: clean freeze/ramp, noise in the free tail.
+                latents_action = torch.where(
+                    rtc.weights < 1, rtc.prior.to(latents_action), latents_action
+                )
+        guided = (rtc is not None and rtc_mode == "guided" and rtc_max_guidance_weight > 0
+                  and bool((rtc.weights < 1).any()))
+        if guided and torch.is_inference_mode_enabled():
+            raise ValueError("guided RTC needs autograd-capable tensors; use torch.no_grad(), not torch.inference_mode()")
 
         input_image = input_image.to(device=self.device, dtype=self.torch_dtype)
         first_frame_latents = self._encode_input_image_latents_tensor(input_image=input_image, tiled=tiled)
@@ -1147,36 +1165,51 @@ class FastWAM(torch.nn.Module):
             dtype=latents_action.dtype,
             shift_override=sigma_shift,
         )
-        if rtc is not None:
+        if rtc is not None and rtc_mode == "inpaint":
             # The initial sample is already the sigma=1 prior anchor. Each
             # projection below supplies the next denoiser's constrained input.
             next_sigmas = torch.cat((
                 infer_timesteps_action[1:].float() / self.infer_action_scheduler.num_train_timesteps,
                 torch.zeros(1, device=self.device),
             ))
+        action_vjp = getattr(self, "_action_vjp_with_video_cache", None)
         for index, (step_t_action, step_delta_action) in enumerate(zip(infer_timesteps_action, infer_deltas_action)):
             if compile_action_infer:
                 torch.compiler.cudagraph_mark_step_begin()
             timestep_action = step_t_action.unsqueeze(0).to(dtype=latents_action.dtype, device=self.device)
 
-            pred_action_posi = denoise_action_with_video_cache(
-                latents_action=latents_action,
-                timestep_action=timestep_action,
-                context=context,
-                context_mask=context_mask,
-                video_cache_k=video_cache_k,
-                video_cache_v=video_cache_v,
-                action_attention_mask=action_attention_mask,
-            )
-            pred_action = pred_action_posi
+            denoise_inputs = dict(timestep_action=timestep_action, context=context, context_mask=context_mask,
+                                  video_cache_k=video_cache_k, video_cache_v=video_cache_v,
+                                  action_attention_mask=action_attention_mask)
 
+            def denoise(action):
+                return denoise_action_with_video_cache(latents_action=action, **denoise_inputs)
+
+            def vjp(action, sigma, prior, weights):
+                return action_vjp(latents_action=action, sigma=sigma, prior=prior, weights=weights,
+                                  **denoise_inputs)
+
+            pred_action = (
+                rtc.guided_velocity(
+                    latents_action, step_t_action.float() / self.infer_action_scheduler.num_train_timesteps,
+                    denoise, rtc_max_guidance_weight,
+                    vjp=vjp if action_vjp is not None else None,
+                ) if guided else denoise(latents_action)
+            )
+
+            if rtc is not None and rtc_mode == "clean":
+                pred_action = pred_action * rtc.weights.to(pred_action)
             latents_action = self.infer_action_scheduler.step(pred_action, step_delta_action, latents_action)
-            if rtc is not None:
+            if rtc is not None and rtc_mode == "inpaint":
                 # Preserve the clean frozen endpoint in FP32, without changing
                 # the dtype/shape seen by any compiled denoiser invocation.
                 if index == num_inference_steps - 1:
                     latents_action = latents_action.float()
                 latents_action = rtc.constrain(latents_action, next_sigmas[index])
+
+        if rtc is not None and rtc_mode == "clean":
+            # Avoid returning a BF16-rounded frozen target after decoding/rebasing.
+            latents_action = torch.where(rtc.weights == 0, rtc.prior, latents_action.float())
 
         return {
             "action": latents_action[0].detach().to(device="cpu", dtype=torch.float32),
