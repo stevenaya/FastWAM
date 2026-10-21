@@ -201,6 +201,9 @@ Metadata `denoising_steps` changes the step count for subsequent calls.
 `--transport dora` uses `dora_openarm_local_policy_server.dora_runner`. The model environment
 must separately provide a Dora version compatible with the workspace; default
 socket mode does not import Dora. Do not merge Torch/JAX/model environments.
+The Python 3.10 deployment profile's optional SDK is Dora 0.5.0, not the current
+workspace's Dora 1.0.1. Use Socket mode for that workspace; direct Dora 1.0.1
+requires a separately validated Python 3.11+ model environment.
 Optional `--warmup-steps N --warmup-sample observation.npz` runs recorded inputs
 before publishing readiness and discards their actions. Warmup does not consume
 the first real action/reset marker. `--seed` fixes inference noise for comparisons.
@@ -292,13 +295,141 @@ the model algorithm. `infer-hz`, `action-window-start/size`, reset-gap and chunk
 logging remain caller settings in the YAML, not server CLI arguments. Resets and
 disconnect discard the model's plan cache; clock alignment assumes a shared host.
 
+## Experimental TRT video prefill
+
+By default, `--trt-engine-dir DIR` replaces only the video expert's K/V prefill.
+VAE encoding, action denoising, and the full guided RTC input VJP remain in
+PyTorch unless action engines are explicitly enabled below. An ordinary TRT
+forward engine is not a replacement for the guided action backward pass.
+This option is off by default and cannot be combined with `compile-action-infer`.
+No RTC timing, window, prior, or guidance rules are changed.
+
+Install the optional conversion dependencies in the model environment:
+
+```bash
+bash scripts/setup_openarm_inference.sh --extra trt --group test
+```
+
+Run offline, with the GPU free. No dataflow or actuator is started:
+
+```bash
+ASSETS=/path/to/downloaded/100000
+OUT=/path/to/trt/fastwam-video-prefill
+MODEL_ARGS=(
+  --run-dir "$ASSETS/run" --checkpoint-file "$ASSETS/run/weights.pt"
+  --model-base-path "$ASSETS/base_models" --text-cache-dir "$ASSETS/text_embeds"
+  --warmup-sample "$ASSETS/warmup/observation.npz"
+  --denoising-steps 10 --torch-num-threads 2
+)
+for stage in export build verify; do
+  taskset -c 0-7 .venv/bin/python scripts/convert_openarm_trt.py "$stage" \
+    --output-dir "$OUT" "${MODEL_ARGS[@]}" || break
+done
+```
+
+The BF16 engine has fixed shapes captured from the recorded observation. Export
+uses real-valued FP32 RoPE instead of complex128, so it is not assumed bitwise
+equivalent. `verification.json` records K/V errors, decoded arm/gripper group
+relative L2, and full guided `policy.predict` latency with identical observation,
+prior and seed. The action-group check uses the executable window (indices
+16 onward); full-chunk errors are reported separately. The script rejects
+non-finite outputs or action-group errors over 2%. This is a recorded-input
+check, not a robot/task-success validation.
+Do not enable the YAML option until the real-weight GPU comparison passes.
+
+Keep engines outside the downloaded asset bundle. A new checkpoint or image/
+context layout needs a new export; engines are built for the local GPU/TRT version.
+There is no startup rehash of multi-gigabyte weights. Fresh output tensors are
+kept alive by action autograd; TRT never overwrites a saved guided-VJP input.
+
+Local check on RTX 5090 / TRT 10.15.1.29 (2026-10-11): 10 denoising steps,
+Torch threads 2, CPU affinity 0-7, one recorded observation, 5 warmup + 30 timed
+calls per variant. Mean full guided prediction was 365.1 ms native vs 351.0 ms
+with video TRT (3.9% reduction); P95 was 378.2 vs 353.1 ms. Executable-window
+relative L2 was at most 0.0693% for an arm and 0.1936% for a gripper. This is
+not live dataflow latency or a demonstration that the 32-point RTC horizon no
+longer runs out. Action-side VJP cost remains. Workspace experiment:
+`exp/FastWAM/fastwam_pillow_100k_guided_trt.yaml`; the native YAML is unchanged.
+The private socket smoke also passed with TRT, including warmup, input release,
+reset and a simulated executor-prior handoff (guided call 347.7 ms). No robot
+was connected. Artifacts and reports on this host are in
+`/hdd_data/hilab/trt/fastwam-pillow-100k-guided-video-bf16/`.
+
+## Action forward and guided TRT
+
+`--trt-action` defaults to `none`, preserving the video-only deployment. With the
+same `--trt-engine-dir`:
+
+- `forward` loads `action_forward.engine` for ordinary, inpaint and clean sampling.
+- `guided` additionally loads `action_guided.engine` for guided sampling; ordinary
+  bootstrap/reset calls still use the smaller forward engine.
+
+The guided engine returns velocity and the full input VJP of the clean estimate,
+including cross-token derivatives. Forward intermediates are part of the same
+graph. It does not run a second PyTorch forward/backward or substitute an identity
+Jacobian. Prior, freeze/ramp weights, sigma, time features, context and video K/V
+are engine inputs, not values fixed to the export sample. The existing guidance
+cap and Euler/projection updates remain in Torch. VAE also remains in Torch.
+`forward` is rejected for guided RTC, and both action modes require
+`compile-action-infer: false`.
+
+Conversion uses Torch 2.7 `make_fx` and ATen backward decompositions, with math
+SDPA so backward is exportable. LayerNorm statistics retain FP32 opmath on CUDA.
+This changes numerical kernels, not the VJP definition; validate decoded actions
+as well as early/mid/late velocity and correction outputs.
+
+Place or symlink the matching `video_prefill.engine` in the output directory,
+then reuse the `MODEL_ARGS` from the video example:
+
+```bash
+for stage in export build verify; do
+  taskset -c 0-7 .venv/bin/python scripts/convert_openarm_action_trt.py "$stage" \
+    --output-dir "$OUT" "${MODEL_ARGS[@]}" || break
+done
+```
+
+This builds both engines. `--components forward` or `--components guided` selects
+an individual export/build. Guided deployment requires both action engines.
+Reports are `action.manifest.json` and `action.verification.json`; the latter
+compares ordinary/inpaint/clean/guided decoded actions to native Torch, using the
+same seed, observation and prior. No robot nodes are started by these tools.
+
+RTX 5090 check (2026-10-11, 10 steps, Torch threads 2, P cores 0-7,
+5 warmup + 30 timed calls, recorded observation):
+
+| Sampling | Native mean | Video + action TRT mean |
+| --- | ---: | ---: |
+| Ordinary | 174.2 ms | 54.8 ms |
+| Inpaint | 176.2 ms | 55.4 ms |
+| Clean | 175.4 ms | 55.2 ms |
+| Guided | 360.4 ms | 90.1 ms |
+
+Decoded arm/gripper group relative L2 was below 0.5% in these comparisons.
+Additional checks passed with a 4-step freeze, and with 6 denoising steps,
+3-step freeze, linear 8-step ramp and guidance cap 4. These checks prohibited
+`torch.autograd.grad` at runtime and confirmed zero fallback backward calls.
+This does not establish live control latency or task success.
+
+Workspace configs (native/video-only configs remain unchanged):
+
+- `exp/FastWAM/fastwam_pillow_100k_action_trt.yaml`: ordinary, executor blend.
+- `exp/FastWAM/fastwam_pillow_100k_guided_action_trt.yaml`: guided, executor switch.
+
+Engines and reports on this host:
+`/hdd_data/hilab/trt/fastwam-pillow-100k-action-bf16/`.
+The video engine is a symlink to the previously verified video-only directory.
+Private socket verification also passed: ordinary/reset calls were about 55 ms,
+the guided call was 91.9 ms, and ping, SHM release, simulated executor handoff
+and shutdown succeeded. The physical dataflow was not started.
+
 ## Validation
 
 CPU tests (runtime and local policy node source directories on PYTHONPATH):
 
 ```bash
 CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-  python -m unittest scripts.test_openarm_runtime scripts.test_openarm_rtc_model -v
+  python -m unittest scripts.test_openarm_runtime scripts.test_openarm_rtc_model \
+    scripts.test_openarm_deployment scripts.test_openarm_trt -v
 ```
 
 `scripts/check_openarm_runtime.py` launches a temporary socket server, uses a

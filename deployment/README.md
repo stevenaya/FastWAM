@@ -48,8 +48,11 @@ For direct Dora mode, additionally install the optional SDK/caller dependencies:
 bash scripts/setup_openarm_inference.sh --extra dora --group test
 ```
 
-This extra pins Dora SDK 0.5.0; it must match the deployment graph's Dora runtime.
-Socket mode keeps the model and Dora environments separate and is the default.
+This extra pins Dora SDK 0.5.0 and is only for matching legacy Dora 0.5 graphs.
+The current evaluation workspace runs Dora 1.0.1, whose SDK requires Python 3.11
+or newer. Use Socket mode with this Python 3.10 model environment; installing
+the legacy extra does not provide direct Dora 1.0.1 compatibility. Socket mode
+keeps the model and Dora environments separate and is the default.
 Setting up the robot driver, UI and dataflow remains the eval workspace's task;
 this model environment does not install hardware drivers or start a graph.
 Running the setup script again without `--extra dora` removes that optional extra.

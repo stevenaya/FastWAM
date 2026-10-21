@@ -243,10 +243,16 @@ class BackendTest(unittest.TestCase):
         self.assertTrue(parse_args([*required, "--time-align-actions"]).time_align_actions)
         guided = parse_args([*required, "--rtc-mode", "guided", "--rtc-max-guidance-weight", "3"])
         self.assertEqual((guided.rtc_mode, guided.rtc_max_guidance_weight), ("guided", 3.))
+        forward = parse_args([*required, "--trt-engine-dir", "/tmp/engines", "--trt-action", "forward"])
+        self.assertEqual(forward.trt_action, "forward")
         for extra in (["--denoising-steps", "0"], ["--warmup-steps", "1"],
                       ["--rtc-ramp-steps", "-1"], ["--rtc-margin-ms", "nan"],
                       ["--rtc-max-guidance-weight", "-1"], ["--rtc-max-guidance-weight", "nan"],
                       ["--rtc-mode", "guided", "--compile-action-infer"],
+                      ["--trt-action", "forward"],
+                      ["--trt-engine-dir", "/tmp/engines", "--trt-action", "guided", "--compile-action-infer"],
+                      ["--trt-engine-dir", "/tmp/engines", "--trt-action", "forward",
+                       "--rtc-source", "executor", "--rtc-mode", "guided"],
                       ["--action-window-size", "0"], ["--arrow-memory-map"]):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parse_args(["--run-dir", "/tmp/run", "--checkpoint", "/tmp/step.pt", *extra])

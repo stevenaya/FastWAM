@@ -22,6 +22,8 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--model-base-path", type=Path, required=True)
     parser.add_argument("--text-cache-dir", type=Path, required=True)
+    parser.add_argument("--trt-engine-dir", type=Path)
+    parser.add_argument("--trt-action", choices=("none", "forward", "guided"), default="none")
     parser.add_argument("--torch-num-threads", type=int, default=4)
     parser.add_argument("--rtc", action="store_true", help="Also verify a simulated executor handoff")
     parser.add_argument("--rtc-mode", choices=("inpaint", "clean", "guided"), default="inpaint")
@@ -57,6 +59,8 @@ def main():
                    "--socket-path", address, "--local-server", "--seed", "42",
                    "--torch-num-threads", str(args.torch_num_threads),
                    "--warmup-steps", "4", "--warmup-sample", str(args.sample)]
+        if args.trt_engine_dir is not None:
+            command += ["--trt-engine-dir", str(args.trt_engine_dir), "--trt-action", args.trt_action]
         if args.rtc:
             command += ["--rtc-source", "executor", "--rtc-mode", args.rtc_mode,
                         "--rtc-max-guidance-weight", str(args.rtc_max_guidance_weight)]

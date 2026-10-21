@@ -15,6 +15,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dora = ["dora-openarm-local-policy-server", "dora-rs==0.5.0"]
+trt = ["onnx==1.20.1", "tensorrt-cu12==10.15.1.29"]
 
 [dependency-groups]
 test = ["pytest>=8,<9"]

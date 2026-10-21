@@ -164,6 +164,15 @@ def create_backend(args):
         text_cache_dir=args.text_cache_dir, compile_action_infer=args.compile_action_infer,
         seed=args.seed,
     )
+    if args.trt_engine_dir is not None:
+        from open_eval.trt import install_video_prefill
+
+        install_video_prefill(policy, args.trt_engine_dir)
+        if args.trt_action != "none":
+            from open_eval.trt_action import install_action_engines
+
+            install_action_engines(policy, args.trt_engine_dir, guided=args.trt_action == "guided")
+            logging.info("Action TRT mode: %s", args.trt_action)
     logging.info("Loaded FastWAM step %s on %s", policy.checkpoint_step, args.device)
     rtc = ExecutionRTC(
         int(policy.cfg.data.train.num_frames) - 1, margin_ms=args.rtc_margin_ms,
@@ -190,6 +199,10 @@ def parse_args(argv=None):
     parser.add_argument("--denoising-steps", type=int, default=10)
     parser.add_argument("--torch-num-threads", type=int, default=4)
     parser.add_argument("--compile-action-infer", action="store_true")
+    parser.add_argument("--trt-engine-dir", type=Path,
+                        help="TRT engine directory; video prefill by default, action engines are opt-in")
+    parser.add_argument("--trt-action", choices=("none", "forward", "guided"), default="none",
+                        help="Optional action forward TRT, or forward plus full input VJP for guided RTC")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--warmup-steps", type=int, default=0)
     parser.add_argument("--warmup-sample", type=Path, help="Recorded RGB/state/prompt NPZ, never executed")
@@ -206,6 +219,10 @@ def parse_args(argv=None):
     parser.add_argument("--rtc-max-lateness-ms", type=float, default=50)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    if args.trt_action != "none" and (args.trt_engine_dir is None or args.compile_action_infer):
+        parser.error("trt-action requires trt-engine-dir and compile-action-infer=False")
+    if args.trt_action == "forward" and args.rtc_source == "executor" and args.rtc_mode == "guided":
+        parser.error("guided RTC requires trt-action=guided, not the forward-only engine")
     if args.denoising_steps <= 0 or args.torch_num_threads <= 0:
         parser.error("denoising-steps and torch-num-threads must be positive")
     if args.warmup_steps < 0 or (args.warmup_steps and args.warmup_sample is None):
