@@ -1,4 +1,4 @@
-"""Serve trained FastWAM through OpenArm's socket/SHM or direct Dora runtime."""
+"""Serve trained FastWAM on the OpenArm policy socket (protocol 3)."""
 
 import argparse
 import json
@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 import sys
-import time
 
 import numpy as np
 
@@ -16,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-from openarm_policy_runtime import Backend, ModelSession, Prediction, serve
+from openarm_policy_runtime import Backend, ModelSession, Param, Prediction, serve
 from open_eval.rtc import ExecutionRTC
 
 
@@ -46,105 +45,84 @@ def inspect_run(run_dir, checkpoint, text_cache_dir=None):
 
 class FastWAMBackend(Backend):
     name = "fastwam"
+    action_hz = 30
+    observation = {"history_delta_indices": [0]}
 
     def __init__(self, policy, *, warmup_sample=None, warmup_steps=0, rtc=None,
-                 rtc_mode="inpaint", rtc_max_guidance_weight=10.0, time_align_actions=False):
+                 rtc_mode="inpaint", rtc_max_guidance_weight=10.0, checkpoint=None):
         self.policy = policy
+        self.checkpoint = checkpoint
         self.camera_shapes = {
             "camera_" + meta["key"]: tuple(meta["raw_shape"][1:]) + (3,)
             for meta in policy.processor.shape_meta["images"]
         }
         self.camera_fields = tuple(self.camera_shapes)
-        self.horizon = int(policy.cfg.data.train.num_frames) - 1
+        self.action_horizon = int(policy.cfg.data.train.num_frames) - 1
         self.warmup_sample, self.warmup_steps = warmup_sample, warmup_steps
         self.rtc = rtc
         self.rtc_mode = rtc_mode
         self.rtc_max_guidance_weight = rtc_max_guidance_weight
-        self.time_align_actions = time_align_actions
+        # With executor RTC the caller sends the running trajectory as the prior.
+        self.wants_prior = rtc is not None
+        self.steps = int(policy.steps)
+        self.params = (Param("denoising_steps", "int", self.steps, min=1),)
+        if rtc is not None:
+            self.params += (
+                Param("rtc_ramp_steps", "int", int(rtc.ramp_steps), min=0),
+                Param("rtc_ramp_rate", "float", float(rtc.ramp_rate), min=0),
+            )
+
+    def rtc_inputs(self, prior, weights):
+        return dict(action_prior=prior, action_update_weights=weights, rtc_mode=self.rtc_mode,
+                    rtc_max_guidance_weight=self.rtc_max_guidance_weight)
 
     def warmup(self):
         if not self.warmup_steps:
             return
         with np.load(self.warmup_sample, allow_pickle=False) as sample:
             observation = {name: sample[name].copy() for name in sample.files}
-        timings = []
         rtc_inputs = {}
         for index in range(self.warmup_steps):
-            started = time.perf_counter_ns()
             result = self.policy.predict(observation, **rtc_inputs)
-            if index >= max(1, self.warmup_steps // 2):
-                timings.append(time.perf_counter_ns() - started)
             if self.rtc is not None and index == 0:
                 # Warm the constrained sampler too; none of these actions are published.
-                rtc_inputs = dict(
-                    action_prior=np.asarray(result["actions"], dtype=np.float32),
-                    action_update_weights=np.linspace(0, 1, self.horizon, dtype=np.float32),
-                    rtc_mode=self.rtc_mode,
-                    rtc_max_guidance_weight=self.rtc_max_guidance_weight,
+                rtc_inputs = self.rtc_inputs(
+                    np.asarray(result["actions"], dtype=np.float32),
+                    np.linspace(0, 1, self.action_horizon, dtype=np.float32),
                 )
-        if self.rtc is not None and timings:
-            self.rtc.delay_ns = float(np.mean(timings))
-            self.rtc.reset()
 
     def predict(self, observation):
-        started_ns = time.time_ns()
-        index = observation.current_index()
-        state = observation.qpos[index]
+        # Rows run oldest to newest; this checkpoint reads the current frame only.
+        state = observation.qpos[-1]
         if state.shape != (16,) or not np.isfinite(state).all():
             raise ValueError("OpenArm requires 16 finite state values, right 7+1 then left 7+1")
         model_obs = {"state": state, "prompt": observation.prompt}
         for field, shape in self.camera_shapes.items():
-            camera = observation.cameras[field][index]
+            camera = observation.cameras[field][-1]
             if camera.shape != shape or camera.dtype != np.uint8:
                 raise ValueError(f"{field}: expected original-resolution RGB uint8 {shape}, got {camera.shape}")
             model_obs[field.removeprefix("camera_")] = camera
-        steps = observation.metadata.get("denoising_steps")
-        if steps is not None:
-            steps = int(steps)
-            if steps <= 0:
-                raise ValueError("denoising_steps must be positive")
-            self.policy.steps = steps
-        execution = None
+        self.policy.steps = int(observation.params.get("denoising_steps", self.steps))
         rtc_inputs = {}
         if self.rtc is not None:
-            prepared = self.rtc.prepare(observation, started_ns)
-            if prepared is None:
-                if self.rtc.probe_due:
-                    probe_started = time.perf_counter_ns()
-                    self.policy.predict(model_obs)
-                    self.rtc.delay_ns = float(time.perf_counter_ns() - probe_started)
-                return Prediction(None, log_data={"rtc": {
-                    "skipped": "no_safe_window", "latency_probe": self.rtc.probe_due,
-                }})
-            prior, weights, execution = prepared
+            prior, weights = self.rtc.prepare(observation.prior, observation.frozen, observation.params)
             if prior is not None:
-                rtc_inputs = dict(action_prior=prior, action_update_weights=weights, rtc_mode=self.rtc_mode,
-                                  rtc_max_guidance_weight=self.rtc_max_guidance_weight)
-        elif self.time_align_actions and not observation.metadata.get("execution_restart"):
-            # Only label the full prediction; the caller crops and executor resamples it.
-            execution = {"action_origin_timestamp_ns": int(observation.timestamp)}
+                rtc_inputs = self.rtc_inputs(prior, weights)
         result = self.policy.predict(model_obs, **rtc_inputs)
         positions = np.asarray(result["actions"], dtype=np.float32)
-        if positions.shape != (self.horizon, 16) or not np.isfinite(positions).all():
-            raise ValueError(f"Expected finite absolute actions [{self.horizon},16], got {positions.shape}")
+        if positions.shape != (self.action_horizon, 16) or not np.isfinite(positions).all():
+            raise ValueError(f"Expected finite absolute actions [{self.action_horizon},16], got {positions.shape}")
         # decode_actions already undoes z-score normalization and rebases arm joints.
         return Prediction(
-            positions, interval_ns=int(1e9 / result["fps"]), cutoff_hz=15,
-            execution=execution,
+            positions,
             timing={"fastwam_predict_ms": result["latency_ms"]},
-            log_data={"checkpoint_step": result["checkpoint_step"],
-                      "denoising_steps": self.policy.steps,
-                      "rtc": {"enabled": self.rtc is not None, "used": bool(rtc_inputs),
-                              "mode": self.rtc_mode,
-                              "max_guidance_weight": self.rtc_max_guidance_weight,
-                              "frozen_steps": execution.get("action_window_start", 0) if execution else 0}},
+            log={"checkpoint_step": result["checkpoint_step"],
+                 "denoising_steps": self.policy.steps,
+                 "rtc": {"enabled": self.rtc is not None, "used": bool(rtc_inputs),
+                         "mode": self.rtc_mode,
+                         "max_guidance_weight": self.rtc_max_guidance_weight,
+                         "frozen_steps": observation.frozen if rtc_inputs else 0}},
         )
-
-    def reset(self, reason):
-        # Text embeddings are immutable; only executor priors belong to an episode.
-        if self.rtc is not None:
-            self.rtc.reset()
-        return False
 
     def close(self):
         self.policy = None
@@ -175,14 +153,13 @@ def create_backend(args):
             logging.info("Action TRT mode: %s", args.trt_action)
     logging.info("Loaded FastWAM step %s on %s", policy.checkpoint_step, args.device)
     rtc = ExecutionRTC(
-        int(policy.cfg.data.train.num_frames) - 1, margin_ms=args.rtc_margin_ms,
+        int(policy.cfg.data.train.num_frames) - 1,
         ramp_steps=args.rtc_ramp_steps, ramp_rate=args.rtc_ramp_rate,
-        max_lateness_ms=args.rtc_max_lateness_ms,
     ) if args.rtc_source == "executor" else None
     return FastWAMBackend(policy, warmup_sample=args.warmup_sample,
                           warmup_steps=args.warmup_steps, rtc=rtc, rtc_mode=args.rtc_mode,
                           rtc_max_guidance_weight=args.rtc_max_guidance_weight,
-                          time_align_actions=args.time_align_actions)
+                          checkpoint=args.checkpoint_file)
 
 
 def parse_args(argv=None):
@@ -192,10 +169,8 @@ def parse_args(argv=None):
     parser.add_argument("--model-base-path", type=Path)
     parser.add_argument("--text-cache-dir", type=Path)
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--transport", choices=("socket", "dora"), default="socket")
     parser.add_argument("--socket-path", default="/dev/shm/fastwam-policy.socket")
     parser.add_argument("--local-server", action=argparse.BooleanOptionalAction, default=True)
-    parser.add_argument("--prompt", default="")
     parser.add_argument("--denoising-steps", type=int, default=10)
     parser.add_argument("--torch-num-threads", type=int, default=4)
     parser.add_argument("--compile-action-infer", action="store_true")
@@ -211,12 +186,8 @@ def parse_args(argv=None):
                         help="inpaint: noisy-prior projection; clean: weighted velocity; guided: action-input VJP")
     parser.add_argument("--rtc-max-guidance-weight", type=float, default=10.0,
                         help="Guided RTC correction cap; 0 disables guidance (default: 10)")
-    parser.add_argument("--time-align-actions", action="store_true",
-                        help="Non-RTC: timestamp actions from the observation, except the first execution window")
-    parser.add_argument("--rtc-margin-ms", type=float, default=10)
     parser.add_argument("--rtc-ramp-steps", type=int, default=6)
     parser.add_argument("--rtc-ramp-rate", type=float, default=5)
-    parser.add_argument("--rtc-max-lateness-ms", type=float, default=50)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     if args.trt_action != "none" and (args.trt_engine_dir is None or args.compile_action_infer):
@@ -231,10 +202,8 @@ def parse_args(argv=None):
         parser.error("rtc-max-guidance-weight must be finite and nonnegative")
     if args.rtc_mode == "guided" and args.compile_action_infer:
         parser.error("guided RTC requires compile-action-infer disabled")
-    if args.rtc_ramp_steps < 0 or any(not math.isfinite(value) or value < 0 for value in (
-        args.rtc_margin_ms, args.rtc_ramp_rate, args.rtc_max_lateness_ms,
-    )):
-        parser.error("RTC margin, ramp and lateness must be finite and nonnegative")
+    if args.rtc_ramp_steps < 0 or not math.isfinite(args.rtc_ramp_rate) or args.rtc_ramp_rate < 0:
+        parser.error("RTC ramp steps and rate must be finite and nonnegative")
     return args
 
 
@@ -244,18 +213,14 @@ def main(argv=None):
     contract = inspect_run(args.run_dir, args.checkpoint_file, args.text_cache_dir)
     logging.info("Inference contract: %s", json.dumps(contract))
     if args.dry_run:
-        print(json.dumps({**contract, "transport": args.transport, "device": args.device}, indent=2))
+        print(json.dumps({**contract, "device": args.device}, indent=2))
         return
-    if args.transport == "dora":
-        from dora_openarm_local_policy_server.dora_runner import serve_dora
-        serve_dora(lambda: create_backend(args), prompt=args.prompt)
-    else:
-        backend = create_backend(args)
-        try:
-            backend.warmup()
-            serve(args.socket_path, lambda: ModelSession(backend), listen=args.local_server)
-        finally:
-            backend.close()
+    backend = create_backend(args)
+    try:
+        backend.warmup()
+        serve(args.socket_path, lambda: ModelSession(backend), listen=args.local_server)
+    finally:
+        backend.close()
 
 
 if __name__ == "__main__":

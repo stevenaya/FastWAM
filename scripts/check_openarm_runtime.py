@@ -14,6 +14,29 @@ import time
 import numpy as np
 
 
+def write_ring(path, fields):
+    """Write one shared-memory slot holding ``fields``; return its wire description."""
+    payload, described = bytearray(), []
+    for name, array in fields.items():
+        described.append({"name": name, "dtype": array.dtype.str, "shape": list(array.shape),
+                          "offset": len(payload)})
+        payload.extend(array.tobytes())
+    Path(path).write_bytes(payload)
+    store = {"path": str(path), "ring_size": len(payload), "slot_count": 1,
+             "slot_size": len(payload), "slot": 0, "payload_size": len(payload)}
+    return store, described
+
+
+def build_request(store, fields, prompt, sequence, *, reset=False, prior=None, frozen=0):
+    """One protocol 3 request for the current frame; ``prior`` continues a running trajectory."""
+    value = {"id": str(sequence), "reset": reset,
+             "obs": {"prompt": prompt, "history": {"dt_ns": [0]},
+                     "arrays": {"store": {**store, "sequence": sequence}, "fields": fields}}}
+    if prior is not None:
+        value["prior"] = {"actions": prior, "frozen": frozen}
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
@@ -36,22 +59,9 @@ def main():
         prompt = str(sample["prompt"].item())
         for key in ("head_left", "wrist_left", "wrist_right"):
             fields["camera_" + key] = sample[key][None].copy()
-    metadata = {"timestamp": time.time_ns(), "history_delta_indices": "0", "inference_trial_id": "offline-smoke"}
-    for name, value in fields.items():
-        if name.startswith("camera_"):
-            metadata.update({name + ".height": value.shape[1], name + ".width": value.shape[2]})
     with tempfile.TemporaryDirectory(prefix="fastwam-socket-") as temp:
         temp = Path(temp)
-        payload, descriptors = bytearray(), {}
-        for name, array in fields.items():
-            descriptors[name] = {"offset": len(payload), "nbytes": array.nbytes,
-                                 "dtype": array.dtype.str, "shape": list(array.shape)}
-            payload.extend(array.tobytes())
-        ring = temp / "ring"
-        ring.write_bytes(payload)
-        descriptor = {"path": str(ring), "ring_size": len(payload), "slot_count": 1,
-                      "slot_size": len(payload), "slot": 0, "payload_size": len(payload),
-                      "sequence": 1, "fields": descriptors, "task_prompt": prompt}
+        store, described = write_ring(temp / "ring", fields)
         address = str(temp / "policy.socket")
         command = [sys.executable, str(root / "open_eval/policy_server.py"),
                    "--run-dir", str(args.run_dir), "--checkpoint", str(args.checkpoint),
@@ -86,47 +96,41 @@ def main():
                                 raise RuntimeError(response["error"])
                             return response
 
-                        assert request({"ping": True})["ready"]
+                        ready = request({"ping": True})
+                        card = ready["card"]
+                        assert ready["ready"] and ready["protocol"] == card["protocol"] == 3
+                        assert card["action"] == {"horizon": 32, "hz": 30, "origin_lag": 0.0}
+                        assert card["capabilities"]["prior"] == args.rtc
                         responses = []
-                        def infer(sequence, **overrides):
-                            result = request({"transport": "shm_ring_v1",
-                                              "shm": {**descriptor, "sequence": sequence},
-                                              "metadata": {**metadata, "timestamp": time.time_ns()},
-                                              "chunk_id": str(sequence), **overrides})
-                            assert result["input_sequence"] == sequence
-                            assert sequence in result["released_input_sequences"]
-                            values = np.asarray(result["positions"])
+                        def infer(sequence, **options):
+                            result = request(build_request(store, described, prompt, sequence, **options))
+                            assert result["id"] == str(sequence) and sequence in result["released"]
+                            values = np.asarray(result["actions"])
                             assert values.shape == (32, 16) and np.isfinite(values).all()
                             responses.append(result)
                             return result
 
-                        first = infer(1, reset_reason="request", restart_execution=True)
-                        repeat = infer(2, reset_reason="request", restart_execution=True)
-                        assert first["reset_applied"] and repeat["reset_applied"]
-                        difference = float(np.max(np.abs(np.asarray(first["positions"]) - repeat["positions"])))
+                        first = infer(1, reset=True)
+                        repeat = infer(2, reset=True)
+                        difference = float(np.max(np.abs(np.asarray(first["actions"]) - repeat["actions"])))
                         rtc_error = None
                         if args.rtc:
-                            origin = time.time_ns()
-                            plan = dict(chunk_id="adopted-2", sample_chunk_id="2",
-                                        start_timestamp_ns=origin, interval_ns=repeat["interval"],
-                                        positions=repeat["positions"],
-                                        inference_started_timestamp_ns=repeat["execution"]["inference_started_timestamp_ns"],
-                                        received_timestamp_ns=origin)
-                            timed = infer(3, execution_plan=plan, metadata={**metadata, "timestamp": origin})
-                            execution = timed["execution"]
-                            frozen = execution["action_window_start"]
-                            assert 0 < frozen < 32 and execution["based_on_chunk_id"] == "adopted-2"
-                            # Same origin and action interval: the frozen prefix must decode back to the plan.
-                            rtc_error = float(np.max(np.abs(np.asarray(timed["positions"])[:frozen] -
-                                                           np.asarray(plan["positions"])[:frozen])))
+                            # Continue the trajectory just predicted: same origin, three rows executed.
+                            frozen = 3
+                            timed = infer(3, prior=repeat["actions"], frozen=frozen)
+                            assert timed["debug"]["log"]["rtc"] == {
+                                "enabled": True, "used": True, "mode": args.rtc_mode,
+                                "max_guidance_weight": args.rtc_max_guidance_weight, "frozen_steps": frozen}
+                            # The frozen prefix must decode back to the prior.
+                            rtc_error = float(np.max(np.abs(np.asarray(timed["actions"])[:frozen] -
+                                                           np.asarray(repeat["actions"])[:frozen])))
                             if args.rtc_mode != "guided":
                                 assert rtc_error < 1e-5, rtc_error
-                        reset = infer(4, reset_reason="trial", restart_execution=True)
-                        if args.rtc:
-                            assert reset["execution"]["based_on_chunk_id"] == ""
+                        fresh = infer(4, reset=True)
+                        assert not fresh["debug"]["log"]["rtc"]["used"]
                         report = {"checkpoint": str(args.checkpoint), "cuda_visible_devices": os.getenv("CUDA_VISIBLE_DEVICES"),
                                   "action_shape": [32, 16], "repeat_max_abs_diff": difference,
-                                  "policy_ms": [r["timing"]["policy_ms"] for r in responses],
+                                  "policy_ms": [r["debug"]["timing"]["policy_ms"] for r in responses],
                                   "rtc": args.rtc, "rtc_mode": args.rtc_mode if args.rtc else None,
                                   "rtc_frozen_max_abs_diff": rtc_error,
                                   "ping": True, "shm_release": True, "reset": True,

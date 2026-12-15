@@ -42,20 +42,10 @@ Accelerate/DeepSpeed. This is not a minimal inference-only dependency set.
 `DS_BUILD_OPS=0` avoids building optional DeepSpeed CUDA operators at setup.
 The legacy root `pyproject.toml` and training environment are unchanged.
 
-For direct Dora mode, additionally install the optional SDK/caller dependencies:
-
-```bash
-bash scripts/setup_openarm_inference.sh --extra dora --group test
-```
-
-This extra pins Dora SDK 0.5.0 and is only for matching legacy Dora 0.5 graphs.
-The current evaluation workspace runs Dora 1.0.1, whose SDK requires Python 3.11
-or newer. Use Socket mode with this Python 3.10 model environment; installing
-the legacy extra does not provide direct Dora 1.0.1 compatibility. Socket mode
-keeps the model and Dora environments separate and is the default.
+The server speaks the policy socket only; the model and Dora environments stay
+separate. The `dora` extra in `pyproject.toml` is no longer used by the server.
 Setting up the robot driver, UI and dataflow remains the eval workspace's task;
 this model environment does not install hardware drivers or start a graph.
-Running the setup script again without `--extra dora` removes that optional extra.
 
 Do not use plain root `uv sync` for this deployment profile. The eval YAML uses
 `UV_NO_SYNC=1` so launching does not unexpectedly change the provisioned environment.
@@ -180,6 +170,5 @@ cd ../..
 ```
 
 Keep the model `.venv` active for the launcher's Python/PyYAML and uv commands.
-The selected default dataflow controls physical hardware. Direct Dora execution,
-hardware behavior, CUDA compilation and this new deployment's GPU RTC remain
+The selected default dataflow controls physical hardware. Hardware behavior, CUDA compilation and this new deployment's GPU RTC remain
 separate validation items, not consequences of a passing environment installation.

@@ -153,16 +153,18 @@ state normalization, finite tensors, action shapes and unclipped action roundtri
 `open_eval/policy_server.py` reuses `scripts.serve_openarm.OpenArmPolicy`, including
 the training camera transforms, cached T5 prompt format, state normalization and
 absolute action decoding. No HTTP hop is used in the evaluation workspace.
-The backend returns the full `[32,16]` action sequence through `ModelSession`.
-The evaluation caller owns pacing, windows, reset boundaries, chunk IDs and logs.
-Socket inputs use `shm_ring_v1` only; direct Dora uses Arrow through the same caller
-session. The old `Session`/Arrow-file socket API is not supported. Immutable text
-embeddings are retained on reset; executor plans are cleared.
+The backend returns the full `[32,16]` action sequence through `ModelSession`
+(policy socket protocol 3). In the handshake it sends its model card: 30 Hz
+actions, horizon 32, the three cameras, current frame only, and the live settings
+it accepts per request. The evaluation caller, the policy node, owns pacing,
+windows, takeover timing, reset boundaries, chunk IDs and logs. Inputs arrive
+through the caller's shared-memory ring. The model keeps nothing between
+requests except its immutable text embeddings.
 
-Runtime contract: `reazon-research/openarm-eval-workspace` commit
-`e6b2801` and its pinned node/model submodules. Use that set together, not arbitrary
-node branch tips. This wrapper follows the same model-only boundary as its
-GR00T and OpenPI entrypoints.
+Runtime contract: the `openarm-policy-runtime` package and policy node of the
+evaluation workspace revision that pins this submodule. Use that set together,
+not arbitrary node branch tips. This wrapper follows the same model-only boundary
+as the GR00T entrypoint.
 
 From the evaluation workspace, use `exp/FastWAM/fastwam_pillow_100k.yaml` with
 `launch_inference.sh --dry-run` first. The example now uses this submodule's `.venv`
@@ -196,36 +198,28 @@ New instructions need a matching cached T5 embedding; missing prompts fail
 explicitly. Prepare them with the existing `scripts/precompute_text_embeds.py`
 and `+override_instruction='...'` before serving. `--compile-action-infer` opts
 into the upstream action-inference compiler; it is off in the validated baseline.
-Metadata `denoising_steps` changes the step count for subsequent calls.
+A request's `params.denoising_steps` sets the step count for that request;
+requests without it use `--denoising-steps`.
 
-`--transport dora` uses `dora_openarm_local_policy_server.dora_runner`. The model environment
-must separately provide a Dora version compatible with the workspace; default
-socket mode does not import Dora. Do not merge Torch/JAX/model environments.
-The Python 3.10 deployment profile's optional SDK is Dora 0.5.0, not the current
-workspace's Dora 1.0.1. Use Socket mode for that workspace; direct Dora 1.0.1
-requires a separately validated Python 3.11+ model environment.
 Optional `--warmup-steps N --warmup-sample observation.npz` runs recorded inputs
 before publishing readiness and discards their actions. Warmup does not consume
 the first real action/reset marker. `--seed` fixes inference noise for comparisons.
 
 ## Executor-aligned RTC
 
-Set `policy.args.rtc-source: executor` in the example YAML; use `none` for native
-ordinary inference. The dataflow must connect `actions-executor/execution_plan`
-to `policy-server/execution_plan`. It already does so at the pinned eval revision.
-Feedback describes the adopted pre-filter command plan, not measured motor motion.
-The caller handles the single pending handoff and stale attempt rejection.
+Set `model.args.rtc-source: executor` in the example YAML; use `none` for native
+ordinary inference. The model card then asks for `prior`. With every request that
+continues a running trajectory the policy node sends that trajectory, resampled at
+30 Hz from this prediction's row 0 (`prior.actions`), and the number of rows that
+will already have been executed at takeover (`prior.frozen`). The trajectory is
+the executor's adopted pre-filter command plan, not measured motor motion. A
+request without `prior` starts afresh and nothing is constrained.
 
-At observation time `t0`, inference start `ts`, action interval `dt`, measured
-latency `D` and margin `M`, freeze `F = ceil((max(0, ts-t0) + D + M)/dt)` steps.
-Warmup initializes latency; executor receipt feedback updates an EWMA once per
-sample. If `F >= H`, return a prefill/skip instead of an unusable timed chunk.
-For fresh observations, a discarded inference probe at most once every five
-seconds can replace a stale oversized latency estimate; it never emits actions.
-Align the absolute plan to `t0 + i*dt`; a just-preceding observation can use one
-retained previous plan. Completed plans hold their last target, as in the executor.
-The backend returns timing and `based_on_chunk_id` in `Prediction.execution`.
-Bootstrap starts at zero; subsequent caller windows begin at `F`.
+The model measures no time. The delay estimate, margin, lateness tolerance, the
+takeover instant and the pending handoff are the policy node's (`rtc_margin_ms`,
+`rtc_max_lateness_ms`, `takeover_mode` in the `policy_node` section); when the
+frozen rows would cover the horizon the node starts afresh instead of asking.
+A prior shorter than the horizon holds its last row, as the executor does.
 
 The absolute prior is rebased to the current raw state through training's relative
 arm transform; grippers stay absolute. Apply the checkpoint's affine action
@@ -279,8 +273,9 @@ path is not supported for VJP. Use `torch.no_grad()`, not an outer
 `torch.inference_mode()`, when calling guided sampling directly.
 
 Every denoising step applies the selected constraint, not just the final decoded result.
-Weights are zero in the frozen prefix, start at zero at takeover and ramp to the
-free region's weight one. `rtc-ramp-rate: 0` is linear; positive rates use a
+Exactly `prior.frozen` rows have weight zero. The ramp to the free region's weight
+one starts at zero on the last frozen row; with `rtc-ramp-steps: 0` the row after
+the frozen prefix is free at once. `rtc-ramp-rate: 0` is linear; positive rates use a
 normalized exponential. Inpaint/clean frozen endpoints are retained in FP32.
 These are inference-time adaptations, not training-time RTC or a guarantee of
 physical continuity or task success. Guided VJP adds backward-pass latency, which
@@ -290,10 +285,11 @@ error without applying the hard-freeze equality assertion used by the other mode
 The current adapter supports the original FastWAM only, not overridden Joint/IDM
 samplers. Ordinary no-prior sampling and its RNG sequence are unchanged.
 
-`rtc-margin-ms`, `rtc-ramp-steps`, `rtc-ramp-rate`, `rtc-max-lateness-ms` configure
-the model algorithm. `infer-hz`, `action-window-start/size`, reset-gap and chunk
-logging remain caller settings in the YAML, not server CLI arguments. Resets and
-disconnect discard the model's plan cache; clock alignment assumes a shared host.
+`rtc-mode`, `rtc-max-guidance-weight`, `rtc-ramp-steps` and `rtc-ramp-rate` configure
+the model algorithm; the two ramp settings can also be sent per request as
+`params.rtc_ramp_steps` and `params.rtc_ramp_rate`. Request rate, windows, margin,
+lateness, reset gap and chunk logging are policy-node settings in the YAML, not
+server CLI arguments.
 
 ## Experimental TRT video prefill
 
@@ -434,8 +430,8 @@ CUDA_VISIBLE_DEVICES= OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
 
 `scripts/check_openarm_runtime.py` launches a temporary socket server, uses a
 recorded NPZ observation, checks full SHM predictions, input release and reset,
-then stops the server. Add `--rtc` to simulate executor feedback and check the
-decoded frozen prefix against its absolute prior. Use a new output directory and
+then stops the server. Add `--rtc` to send the previous prediction as the prior
+with three frozen rows and check the decoded frozen prefix against it. Use a new output directory and
 an explicitly assigned free GPU; it never
 launches Dora or a robot driver. Its outputs contain local observation/action
 records and should not be committed. `artifacts/` is ignored for this reason.
@@ -446,7 +442,7 @@ difference was 0 with seed 42. After two warmups, 10-step policy calls took
 approximately 508-519 ms and one 4-step call 246 ms. These are a few smoke samples,
 not p95/throughput or task-success benchmarks. Playback is 30 Hz; `infer-hz=10`
 is only a rate cap and does not make inference run at 10 Hz. Full robot evaluation
-and direct Dora execution with this backend remain untested.
+with this backend remains untested.
 
 2026-10-09 migration: 22 CPU tests pass (10 protocol/timeline, 12 sampler/codec),
 including rebase outside the clipping range, absolute grippers, frozen/ramp/free
