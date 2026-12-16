@@ -216,7 +216,7 @@ the executor's adopted pre-filter command plan, not measured motor motion. A
 request without `prior` starts afresh and nothing is constrained.
 
 The model measures no time. The delay estimate, margin, lateness tolerance, the
-takeover instant and the pending handoff are the policy node's (`rtc_margin_ms`,
+expected takeover and the pending handoff are the policy node's (`rtc_margin_ms`,
 `rtc_max_lateness_ms`, `takeover_mode` in the `policy_node` section); when the
 frozen rows would cover the horizon the node starts afresh instead of asking.
 A prior shorter than the horizon holds its last row, as the executor does.

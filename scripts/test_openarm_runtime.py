@@ -298,7 +298,7 @@ class NodeWireTest(unittest.TestCase):
         self.assertFalse(card.wants_timestamp)
         self.assertEqual(card.origin_lag, 0)
         self.assertEqual(card.params, ("denoising_steps", "rtc_ramp_steps", "rtc_ramp_rate"))
-        self.assertEqual(self.session.mode, "timed")
+        self.assertEqual(self.session.mode, "aligned")
         self.loop(rtc=False)
         self.assertFalse(self.handshake.card.wants_prior)
         self.assertEqual(self.session.mode, "aligned")
@@ -321,7 +321,7 @@ class NodeWireTest(unittest.TestCase):
         self.assertFalse(context.restart)
         prior = np.asarray(context.wire["prior"]["actions"], dtype=np.float32)
         frozen = context.wire["prior"]["frozen"]
-        self.assertEqual(frozen, -(-(context.takeover_ns - context.origin_ns) // STEP))
+        self.assertEqual(frozen, -(-(context.expected_ns - context.origin_ns) // STEP))
         self.assertEqual(frozen, 3)
         # Row r of the prior is the executed trajectory at the observation time plus r intervals.
         when = context.origin_ns - start + np.arange(len(prior)) * STEP
@@ -335,9 +335,9 @@ class NodeWireTest(unittest.TestCase):
         self.assertEqual(reply["debug"]["log"]["rtc"]["frozen_steps"], frozen)
         self.assertEqual(self.policy.used_steps[-1], 10)
 
-        # And the node hands the executor a chunk that takes over at that time.
+        # And the node hands the executor the whole chunk, on the observation's clock.
         meta = chunk["metadata"]
-        self.assertEqual(meta["takeover_timestamp_ns"], context.takeover_ns)
+        self.assertEqual(meta["row_timestamps_ns"][0], context.origin_ns)
         self.assertTrue(meta["based_on_chunk_id"])
         self.assertFalse(meta["reset"])
 
