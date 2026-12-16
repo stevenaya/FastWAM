@@ -96,7 +96,7 @@ class BackendTest(unittest.TestCase):
         card = ModelSession(self.backend).card
         self.assertEqual(card["name"], "fastwam")
         self.assertEqual(card["checkpoint"], "/run/weights.pt")
-        self.assertEqual(card["action"], {"horizon": 32, "hz": 30, "origin_lag": 0.0})
+        self.assertEqual(card["action"], {"horizon": 32, "hz": 30, "offset": 0, "dt_ns": None, "origin_lag": 0})
         self.assertEqual(card["observation"]["cameras"], ["camera_" + key for key in CAMERAS])
         self.assertEqual(card["observation"]["history_delta_indices"], [0])
         self.assertFalse(card["observation"]["timestamp"])
