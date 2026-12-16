@@ -116,8 +116,7 @@ class FastWAMBackend(Backend):
         return Prediction(
             positions,
             timing={"fastwam_predict_ms": result["latency_ms"]},
-            log={"checkpoint_step": result["checkpoint_step"],
-                 "denoising_steps": self.policy.steps,
+            log={"denoising_steps": self.policy.steps,
                  "rtc": {"enabled": self.rtc is not None, "used": bool(rtc_inputs),
                          "mode": self.rtc_mode,
                          "max_guidance_weight": self.rtc_max_guidance_weight,

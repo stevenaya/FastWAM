@@ -283,11 +283,10 @@ class NodeWireTest(unittest.TestCase):
         offsets = times - times[0]
         grid = np.arange(0, int(offsets[-1]) + 1, 4 * MS)
         positions = np.stack([np.interp(grid, offsets, column) for column in rows.T], axis=1)
-        self.session.observe_plans([{
-            "chunk_id": context.request_id, "positions": positions.tolist(),
-            "row_timestamps_ns": (start + grid).tolist(), "start_timestamp_ns": start,
-            "sample_chunk_id": context.request_id, "execution_status": "adopted",
-            "feedback_timestamp_ns": received, "received_timestamp_ns": received,
+        self.session.observe_receipts([{
+            "chunk_id": context.request_id, "status": "adopted", "timestamp_ns": start,
+            "received_timestamp_ns": received,
+            "plan_timestamps_ns": (start + grid).tolist(), "plan_positions": positions.tolist(),
         }])
         return start, positions
 
