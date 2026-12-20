@@ -1,8 +1,8 @@
 """Executor-prior constraints for FastWAM: which rows follow the running trajectory.
 
-The caller sends the trajectory the arms are executing (``prior``) and how many
-of its rows will already have been executed at takeover (``frozen``). Nothing
-here measures time.
+The caller sends the trajectory the arms are executing (``Prior.actions``) and
+how many rows of the new chunk will already have been executed at takeover
+(``Prior.frozen``). Nothing here measures time.
 """
 
 import numpy as np
@@ -13,10 +13,14 @@ class ExecutionRTC:
         self.horizon = horizon
         self.ramp_steps, self.ramp_rate = ramp_steps, ramp_rate
 
-    def prepare(self, prior, frozen, params):
-        """Return (prior [horizon,16], update weights [horizon]); (None, None) starts afresh."""
+    def prepare(self, prior, params):
+        """Return (prior [horizon,16], update weights [horizon]); (None, None) starts afresh.
+
+        ``prior`` is the runtime's ``Prior`` or None; its ``qpos`` rows are the targets.
+        """
         if prior is None:
             return None, None
+        frozen, prior = int(prior.frozen), prior.actions["qpos"]
         if frozen >= self.horizon:
             raise ValueError(
                 f"prior.frozen {frozen} leaves nothing of the {self.horizon}-row horizon to predict"
