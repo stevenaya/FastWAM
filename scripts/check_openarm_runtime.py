@@ -12,14 +12,16 @@ import tempfile
 import time
 
 import numpy as np
+from openarm_policy_runtime import wire
+
+STEP_NS = 33_333_333  # one action row at 30 Hz
 
 
 def write_ring(path, fields):
-    """Write one shared-memory slot holding ``fields``; return its wire description."""
-    payload, described = bytearray(), []
+    """Write one shared-memory slot holding ``fields``; return where each array lies in it."""
+    payload, described = bytearray(), {}
     for name, array in fields.items():
-        described.append({"name": name, "dtype": array.dtype.str, "shape": list(array.shape),
-                          "offset": len(payload)})
+        described[name] = {"dtype": array.dtype.str, "shape": list(array.shape), "offset": len(payload)}
         payload.extend(array.tobytes())
     Path(path).write_bytes(payload)
     store = {"path": str(path), "ring_size": len(payload), "slot_count": 1,
@@ -27,13 +29,23 @@ def write_ring(path, fields):
     return store, described
 
 
-def build_request(store, fields, prompt, sequence, *, reset=False, prior=None, frozen=0):
-    """One protocol 3 request for the current frame; ``prior`` continues a running trajectory."""
+def build_request(store, arrays, prompt, sequence, *, reset=False, prior=None, frozen=0):
+    """One protocol 5 request for the current frame; ``prior`` continues a running trajectory.
+
+    ``arrays`` is what ``write_ring`` returned: ``qpos`` and the cameras.
+    """
+    cameras = {name: item for name, item in arrays.items() if name != "qpos"}
     value = {"id": str(sequence), "reset": reset,
-             "obs": {"prompt": prompt, "history": {"dt_ns": [0]},
-                     "arrays": {"store": {**store, "sequence": sequence}, "fields": fields}}}
+             # Without a prior the arms are at rest and the chunk is played from its first row.
+             "restart": prior is None,
+             "obs": {"prompt": prompt, "t_ns": time.time_ns(),
+                     "images": {"dt_ns": [0], "arrays": cameras},
+                     "state": {"dt_ns": [0], "arrays": {"qpos": arrays["qpos"]}},
+                     "store": {**store, "sequence": sequence}}}
     if prior is not None:
-        value["prior"] = {"actions": prior, "frozen": frozen}
+        rows = np.ascontiguousarray(prior, dtype=np.float32)
+        value["prior"] = {"dt_ns": [STEP_NS * row for row in range(len(rows))],
+                          "actions": {"qpos": rows}, "frozen": frozen}
     return value
 
 
@@ -55,7 +67,7 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=False)
     root = Path(__file__).resolve().parents[1]
     with np.load(args.sample, allow_pickle=False) as sample:
-        fields = {"position": sample["state"].astype(np.float32)[None]}
+        fields = {"qpos": sample["state"].astype(np.float32)[None]}
         prompt = str(sample["prompt"].item())
         for key in ("head_left", "wrist_left", "wrist_right"):
             fields["camera_" + key] = sample[key][None].copy()
@@ -66,7 +78,7 @@ def main():
         command = [sys.executable, str(root / "open_eval/policy_server.py"),
                    "--run-dir", str(args.run_dir), "--checkpoint", str(args.checkpoint),
                    "--model-base-path", str(args.model_base_path), "--text-cache-dir", str(args.text_cache_dir),
-                   "--socket-path", address, "--local-server", "--seed", "42",
+                   "--socket-path", address, "--seed", "42",
                    "--torch-num-threads", str(args.torch_num_threads),
                    "--warmup-steps", "4", "--warmup-sample", str(args.sample)]
         if args.trt_engine_dir is not None:
@@ -87,55 +99,59 @@ def main():
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                     client.settimeout(120)
                     client.connect(address)
-                    with client.makefile("rw") as io:
-                        def request(value):
-                            io.write(json.dumps(value) + "\n")
-                            io.flush()
-                            response = json.loads(io.readline())
-                            if "error" in response:
-                                raise RuntimeError(response["error"])
-                            return response
+                    channel = wire.Channel(client)
 
-                        ready = request({"ping": True})
-                        card = ready["card"]
-                        assert ready["ready"] and ready["protocol"] == card["protocol"] == 3
-                        assert card["action"] == {"horizon": 32, "hz": 30, "origin_lag": 0.0}
-                        assert card["capabilities"]["prior"] == args.rtc
-                        responses = []
-                        def infer(sequence, **options):
-                            result = request(build_request(store, described, prompt, sequence, **options))
-                            assert result["id"] == str(sequence) and sequence in result["released"]
-                            values = np.asarray(result["actions"])
-                            assert values.shape == (32, 16) and np.isfinite(values).all()
-                            responses.append(result)
-                            return result
+                    def request(value):
+                        channel.send(value)
+                        response = channel.receive()
+                        if response is None:
+                            raise RuntimeError("Server closed the connection")
+                        response = wire.arrays(response)
+                        if "error" in response:
+                            raise RuntimeError(response["error"])
+                        return response
 
-                        first = infer(1, reset=True)
-                        repeat = infer(2, reset=True)
-                        difference = float(np.max(np.abs(np.asarray(first["actions"]) - repeat["actions"])))
-                        rtc_error = None
-                        if args.rtc:
-                            # Continue the trajectory just predicted: same origin, three rows executed.
-                            frozen = 3
-                            timed = infer(3, prior=repeat["actions"], frozen=frozen)
-                            assert timed["debug"]["log"]["rtc"] == {
-                                "enabled": True, "used": True, "mode": args.rtc_mode,
-                                "max_guidance_weight": args.rtc_max_guidance_weight, "frozen_steps": frozen}
-                            # The frozen prefix must decode back to the prior.
-                            rtc_error = float(np.max(np.abs(np.asarray(timed["actions"])[:frozen] -
-                                                           np.asarray(repeat["actions"])[:frozen])))
-                            if args.rtc_mode != "guided":
-                                assert rtc_error < 1e-5, rtc_error
-                        fresh = infer(4, reset=True)
-                        assert not fresh["debug"]["log"]["rtc"]["used"]
-                        report = {"checkpoint": str(args.checkpoint), "cuda_visible_devices": os.getenv("CUDA_VISIBLE_DEVICES"),
-                                  "action_shape": [32, 16], "repeat_max_abs_diff": difference,
-                                  "policy_ms": [r["debug"]["timing"]["policy_ms"] for r in responses],
-                                  "rtc": args.rtc, "rtc_mode": args.rtc_mode if args.rtc else None,
-                                  "rtc_frozen_max_abs_diff": rtc_error,
-                                  "ping": True, "shm_release": True, "reset": True,
-                                  "robot_connected": False}
-                        (args.output_dir / "responses.json").write_text(json.dumps(responses) + "\n")
+                    ready = request({"ping": True})
+                    card = ready["card"]
+                    assert ready["ready"] and ready["protocol"] == card["protocol"] == 5
+                    assert (card["action"]["horizon"], card["action"]["hz"]) == (32, 30)
+                    assert card["capabilities"]["prior"] == args.rtc
+                    responses = []
+
+                    def infer(sequence, **options):
+                        result = request(build_request(store, described, prompt, sequence, **options))
+                        assert result["id"] == str(sequence) and sequence in result["released"]
+                        values = result["actions"]["qpos"]
+                        assert values.shape == (32, 16) and np.isfinite(values).all()
+                        responses.append(result)
+                        return values, result
+
+                    first, _ = infer(1, reset=True)
+                    repeat, _ = infer(2, reset=True)
+                    difference = float(np.max(np.abs(first - repeat)))
+                    rtc_error = None
+                    if args.rtc:
+                        # Continue the trajectory just predicted: same origin, three rows executed.
+                        frozen = 3
+                        timed, result = infer(3, prior=repeat, frozen=frozen)
+                        assert result["debug"]["log"]["rtc"] == {
+                            "enabled": True, "used": True, "mode": args.rtc_mode,
+                            "max_guidance_weight": args.rtc_max_guidance_weight, "frozen_steps": frozen}
+                        # The frozen prefix must decode back to the prior.
+                        rtc_error = float(np.max(np.abs(timed[:frozen] - repeat[:frozen])))
+                        if args.rtc_mode != "guided":
+                            assert rtc_error < 1e-5, rtc_error
+                    _, fresh = infer(4, reset=True)
+                    assert not fresh["debug"]["log"]["rtc"]["used"]
+                    report = {"checkpoint": str(args.checkpoint), "cuda_visible_devices": os.getenv("CUDA_VISIBLE_DEVICES"),
+                              "action_shape": [32, 16], "repeat_max_abs_diff": difference,
+                              "predict_ms": [r["debug"]["timing"]["predict_ms"] for r in responses],
+                              "rtc": args.rtc, "rtc_mode": args.rtc_mode if args.rtc else None,
+                              "rtc_frozen_max_abs_diff": rtc_error,
+                              "ping": True, "shm_release": True, "reset": True,
+                              "robot_connected": False}
+                    (args.output_dir / "responses.json").write_text(
+                        json.dumps(responses, default=lambda array: array.tolist()) + "\n")
             finally:
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGINT)

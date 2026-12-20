@@ -1,4 +1,4 @@
-"""Serve trained FastWAM on the OpenArm policy socket (protocol 4)."""
+"""Serve trained FastWAM on the OpenArm policy socket (protocol 5)."""
 
 import argparse
 import json
@@ -190,7 +190,6 @@ def parse_args(argv=None):
     parser.add_argument("--text-cache-dir", type=Path)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--socket-path", default="/dev/shm/fastwam-policy.socket")
-    parser.add_argument("--local-server", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--denoising-steps", type=int, default=10)
     parser.add_argument("--action-hz", type=float, default=30.0,
                         help="Rate of the action rows the checkpoint was trained to predict")
@@ -240,7 +239,7 @@ def main(argv=None):
     backend = create_backend(args)
     try:
         backend.warmup()
-        serve(args.socket_path, lambda: ModelSession(backend), listen=args.local_server)
+        serve(args.socket_path, lambda: ModelSession(backend))
     finally:
         backend.close()
 

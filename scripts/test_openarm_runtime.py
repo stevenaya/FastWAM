@@ -1,9 +1,9 @@
-"""CPU contract tests against the OpenArm runtime (protocol 3) and the real policy node."""
+"""CPU contract tests against the OpenArm runtime (protocol 5) and the real policy node."""
 
 import contextlib
 import io
-import json
 from pathlib import Path
+import socket
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -13,15 +13,15 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from openarm_policy_runtime import ModelSession, Observation, serve_connection
-from openarm_policy_runtime.logging import json_default
+from openarm_policy_runtime import ModelSession, Observation, Prior, serve_connection
+from openarm_policy_runtime import wire as model_wire
 from open_eval.policy_server import FastWAMBackend, parse_args
 from open_eval.rtc import ExecutionRTC
 from scripts.check_openarm_runtime import build_request, write_ring
 
 try:  # The workspace policy node; its tests are skipped where it is not importable.
     import pyarrow as pa
-    from dora_openarm_local_policy_server import protocol
+    from dora_openarm_local_policy_server import protocol, wire
     from dora_openarm_local_policy_server.config import Config
     from dora_openarm_local_policy_server.session import Session
     from dora_openarm_local_policy_server.shm_ring import SharedMemoryRingWriter
@@ -53,21 +53,35 @@ class FakePolicy:
 def observation(**extra):
     """Two history rows, oldest first; the model must read the last one."""
     return Observation(
-        qpos=np.stack([np.full(16, 0.1), np.full(16, 0.2)]).astype(np.float32),
-        cameras={"camera_" + key: np.stack([np.zeros((2, 3, 3), np.uint8),
-                                            np.full((2, 3, 3), i + 1, np.uint8)])
-                 for i, key in enumerate(CAMERAS)},
-        prompt="task", history_dt_ns=(-STEP, 0), **extra,
+        prompt="task", timestamp=123,
+        images={"camera_" + key: np.stack([np.zeros((2, 3, 3), np.uint8),
+                                           np.full((2, 3, 3), i + 1, np.uint8)])
+                for i, key in enumerate(CAMERAS)},
+        image_dt_ns=(-STEP, 0),
+        state={"qpos": np.stack([np.full(16, 0.1), np.full(16, 0.2)]).astype(np.float32)},
+        state_dt_ns=(-STEP, 0), **extra,
     )
 
 
-class Duplex(io.StringIO):
-    def __init__(self, requests):
-        super().__init__("".join(json.dumps(request) + "\n" for request in requests))
-        self.responses = []
+def sent(rows, frozen):
+    """The prior as the caller sends it: rows on the model's own row times."""
+    return Prior(dt_ns=tuple(STEP * row for row in range(len(rows))), actions={"qpos": rows}, frozen=frozen)
 
-    def write(self, value):
-        self.responses.append(json.loads(value))
+
+def converse(session, requests):
+    """Send ``requests`` over a real socket to the runtime's loop; return its replies."""
+    client, server = socket.socketpair()
+    with client, server:
+        channel = model_wire.Channel(client)
+        for request in requests:
+            channel.send(request)
+        client.shutdown(socket.SHUT_WR)
+        serve_connection(model_wire.Channel(server), session)
+        server.shutdown(socket.SHUT_WR)
+        replies = []
+        while (reply := channel.receive()) is not None:
+            replies.append(model_wire.arrays(reply))
+    return replies
 
 
 class BackendTest(unittest.TestCase):
@@ -84,7 +98,7 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(list(seen), ["state", "prompt", "head_left", "wrist_left", "wrist_right"])
         np.testing.assert_array_equal(seen["state"], np.full(16, 0.2, np.float32))
         np.testing.assert_array_equal(seen["wrist_right"], np.full((2, 3, 3), 3, np.uint8))
-        self.assertEqual(result.actions.shape, (32, 16))
+        self.assertEqual(result.actions["qpos"].shape, (32, 16))
         self.assertIsNone(result.dt_ns)
         self.assertEqual(result.log["denoising_steps"], 4)
         self.assertEqual(self.policy.priors, [{}])
@@ -93,29 +107,34 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(self.policy.used_steps, [4, 10])
 
     def test_card(self):
-        card = ModelSession(self.backend).card
+        card = ModelSession(self.backend).card.to_wire()
+        parts = [{"name": "right", "size": 8}, {"name": "left", "size": 8}]
         self.assertEqual(card["name"], "fastwam")
         self.assertEqual(card["checkpoint"], "/run/weights.pt")
-        self.assertEqual(card["action"], {"horizon": 32, "hz": 30, "offset": 0, "dt_ns": None, "origin_lag": 0})
-        self.assertEqual(card["observation"]["cameras"], ["camera_" + key for key in CAMERAS])
-        self.assertEqual(card["observation"]["history_delta_indices"], [0])
-        self.assertFalse(card["observation"]["timestamp"])
-        self.assertEqual(card["capabilities"], {"stop_and_go": True, "prior": False})
+        self.assertEqual(card["action"], {"fields": ["qpos"], "parts": parts, "horizon": 32, "hz": 30,
+                                          "offset": 0, "dt_ns": None, "origin_lag": 0})
+        self.assertEqual(card["observation"]["images"],
+                         {"cameras": ["camera_" + key for key in CAMERAS], "history_dt_ns": [0], "size": None})
+        self.assertEqual(card["observation"]["state"],
+                         {"fields": ["qpos"], "history_dt_ns": [0], "parts": parts})
+        self.assertEqual(card["capabilities"], {"prior": False})
         self.assertEqual([param["name"] for param in card["params"]], ["denoising_steps"])
-        card = ModelSession(self.rtc_backend(ramp_steps=12, ramp_rate=1)).card
+        card = ModelSession(self.rtc_backend(ramp_steps=12, ramp_rate=1)).card.to_wire()
         self.assertTrue(card["capabilities"]["prior"])
         self.assertEqual({param["name"]: param["default"] for param in card["params"]},
                          {"denoising_steps": 10, "rtc_ramp_steps": 12, "rtc_ramp_rate": 1.0})
 
     def test_invalid_inputs_fail_before_model(self):
         with self.assertRaises(KeyError):
-            self.backend.predict(Observation(np.zeros((1, 16), np.float32), {}, "task", (0,)))
+            self.backend.predict(Observation(
+                prompt="task", timestamp=123, images={}, image_dt_ns=(0,),
+                state={"qpos": np.zeros((1, 16), np.float32)}, state_dt_ns=(0,)))
         wrong = observation()
-        wrong.cameras["camera_head_left"] = np.zeros((2, 4, 4, 3), np.uint8)
+        wrong.images["camera_head_left"] = np.zeros((2, 4, 4, 3), np.uint8)
         with self.assertRaises(ValueError):
             self.backend.predict(wrong)
         wrong = observation()
-        wrong.qpos[-1, 0] = np.nan
+        wrong.state["qpos"][-1, 0] = np.nan
         with self.assertRaises(ValueError):
             self.backend.predict(wrong)
         self.assertEqual(self.policy.observations, [])
@@ -123,7 +142,7 @@ class BackendTest(unittest.TestCase):
     def test_prior_becomes_targets_and_update_weights(self):
         backend = self.rtc_backend(ramp_steps=3, ramp_rate=0)
         prior = np.repeat(np.arange(32, dtype=np.float32)[:, None], 16, axis=1)
-        result = backend.predict(observation(prior=prior, frozen=2))
+        result = backend.predict(observation(prior=sent(prior, 2)))
         passed = self.policy.priors[-1]
         np.testing.assert_array_equal(passed["action_prior"], prior)
         # Exactly two rows are frozen: the ramp's zero point is the last of them.
@@ -135,28 +154,28 @@ class BackendTest(unittest.TestCase):
     def test_ramp_settings_per_request_and_exponential_shape(self):
         rtc = ExecutionRTC(32, ramp_steps=6, ramp_rate=5)
         prior = np.zeros((32, 16), np.float32)
-        _, weights = rtc.prepare(prior, 4, {})
+        _, weights = rtc.prepare(sent(prior, 4), {})
         self.assertEqual(np.count_nonzero(weights == 0), 4)
         self.assertTrue((np.diff(weights[3:10]) >= 0).all() and weights[9] == 1)
         linear = np.arange(6) / 6
         self.assertTrue((weights[3:9][1:] > linear[1:]).all())  # Rate 5 rises faster than linear.
-        _, weights = rtc.prepare(prior, 4, {"rtc_ramp_steps": 0})
+        _, weights = rtc.prepare(sent(prior, 4), {"rtc_ramp_steps": 0})
         np.testing.assert_array_equal(weights, [0] * 4 + [1] * 28)
-        _, weights = rtc.prepare(prior, 0, {"rtc_ramp_steps": 2, "rtc_ramp_rate": 0})
+        _, weights = rtc.prepare(sent(prior, 0), {"rtc_ramp_steps": 2, "rtc_ramp_rate": 0})
         np.testing.assert_array_equal(weights[:3], [0, 0.5, 1])  # Nothing frozen: start on the prior.
-        _, weights = rtc.prepare(prior, 31, {})
+        _, weights = rtc.prepare(sent(prior, 31), {})
         np.testing.assert_array_equal(weights[:30], np.zeros(30))
         self.assertEqual(weights[30], 0)
 
     def test_short_prior_holds_its_last_row_and_bad_priors_are_refused(self):
         rtc = ExecutionRTC(32)
         short = np.repeat(np.arange(5, dtype=np.float32)[:, None], 16, axis=1)
-        targets, _ = rtc.prepare(short, 2, {})
+        targets, _ = rtc.prepare(sent(short, 2), {})
         np.testing.assert_array_equal(targets[:, 0], [0, 1, 2, 3] + [4] * 28)
         for prior, frozen in ((np.zeros((32, 16)), 32), (np.zeros((32, 14)), 2), (np.zeros((0, 16)), 0)):
             with self.assertRaises(ValueError):
-                rtc.prepare(prior, frozen, {})
-        self.assertEqual(rtc.prepare(None, 0, {}), (None, None))
+                rtc.prepare(sent(prior, frozen), {})
+        self.assertEqual(rtc.prepare(None, {}), (None, None))
 
     def test_no_prior_constrains_nothing(self):
         backend = self.rtc_backend()
@@ -183,29 +202,27 @@ class BackendTest(unittest.TestCase):
         )
 
     def test_socket_loop_with_the_smoke_check_requests(self):
-        """The offline GPU check's request builder is valid protocol 3 for this backend."""
+        """The offline GPU check's request builder is valid protocol 5 for this backend."""
         backend = self.rtc_backend()
         session = ModelSession(backend)
-        self.addCleanup(session.close)
         single = observation()
-        fields = {"position": single.qpos[-1:], **{k: v[-1:] for k, v in single.cameras.items()}}
+        fields = {"qpos": single.state["qpos"][-1:], **{k: v[-1:] for k, v in single.images.items()}}
         with tempfile.TemporaryDirectory() as temp:
             store, described = write_ring(Path(temp) / "ring", fields)
             first = build_request(store, described, "task", 8, reset=True)
-            prior = (np.full((32, 16), 0.2, np.float32) + 0.5).tolist()
-            stream = Duplex([{"ping": True}, first,
-                             build_request(store, described, "task", 9, prior=prior, frozen=3),
-                             {**build_request(store, described, "task", 10), "restart_execution": True}])
-            serve_connection(stream, session)
-        ready, result, timed, refused = stream.responses
+            prior = np.full((32, 16), 0.2, np.float32) + 0.5
+            ready, result, timed, refused = converse(session, [
+                {"ping": True}, first,
+                build_request(store, described, "task", 9, prior=prior, frozen=3),
+                {**build_request(store, described, "task", 10), "restart_execution": True}])
         self.assertTrue(ready["ready"])
-        self.assertEqual((ready["protocol"], ready["card"]["protocol"]), (3, 3))
+        self.assertEqual((ready["protocol"], ready["card"]["protocol"]), (5, 5))
         self.assertEqual(set(result), {"id", "actions", "released", "debug"})
         self.assertEqual((result["id"], result["released"]), ("8", [8]))
-        np.testing.assert_allclose(result["actions"], backend.predict(observation()).actions)
+        np.testing.assert_allclose(result["actions"]["qpos"], backend.predict(observation()).actions["qpos"])
         self.assertEqual(result["debug"]["log"]["rtc"]["used"], False)
         self.assertEqual(timed["debug"]["log"]["rtc"]["frozen_steps"], 3)
-        self.assertIn("fastwam_predict_ms", timed["debug"]["timing"])
+        self.assertIn("fastwam_predict_ms", timed["debug"]["log"])
         # A key the protocol does not know is an error, and the input is still released.
         self.assertIn("restart_execution", refused["error"])
         self.assertEqual((refused["id"], refused["released"]), ("10", [10]))
@@ -243,41 +260,53 @@ class NodeWireTest(unittest.TestCase):
         self.policy = FakePolicy()
         self.backend = FastWAMBackend(self.policy, rtc=ExecutionRTC(32, ramp_steps=4) if rtc else None)
         self.model = ModelSession(self.backend)
-        self.handshake = protocol.parse_handshake(json.loads(json.dumps(self.model.handle({"ping": True}))))
+        self.handshake = protocol.parse_handshake(wire.unpack(wire.pack(self.model.handshake())))
         self.now = T0
-        self.session = Session(Config(socket="unused", reset_gap=None, **node),
-                               self.handshake.card, clock=lambda: self.now)
+        self.session = Session(Config(socket="unused", **node), self.handshake.card, clock=lambda: self.now)
         temp = tempfile.TemporaryDirectory()
         self.ring = SharedMemoryRingWriter(temp.name)
         for cleanup in (temp.cleanup, self.ring.close, self.model.close):
             self.addCleanup(cleanup)
 
-    def request(self, value, *, latency_ms=60, **extra):
+    def observation(self, timestamp, value):
+        """One observation as the observer sends it: the three cameras and the current state."""
+        def table(rows):
+            return pa.ListArray.from_arrays(pa.array([0, len(rows)], type=pa.int32()), rows)
+
+        names = ["camera_" + key for key in CAMERAS]
+        times = pa.array([timestamp], type=pa.int64())
+        pixels = pa.FixedShapeTensorArray.from_numpy_ndarray(np.zeros((1, 2, 3, 3), np.uint8))
+        images = pa.StructArray.from_arrays(
+            [times, *[pixels for _ in names], pa.StructArray.from_arrays([times for _ in names], names)],
+            ["timestamp_ns", *names, "source_timestamp_ns"])
+        qpos = pa.array([[float(value)] * 16], type=pa.list_(pa.float32()))
+        states = pa.StructArray.from_arrays(
+            [times, pa.StructArray.from_arrays([qpos], ["qpos"]),
+             pa.StructArray.from_arrays([times, times], ["right", "left"])],
+            ["timestamp_ns", "state", "source_timestamp_ns"])
+        return pa.StructArray.from_arrays(
+            [pa.array([1], type=pa.int64()), pa.array(["fold the towel"]), pa.array([None], type=pa.string()),
+             table(images), table(states)],
+            ["id", "task_prompt", "phase_classifier_result", "images", "states"])
+
+    def request(self, value, *, latency_ms=60, params=None):
         """One observation taken 15 ms ago: the node's context, the wire reply and the chunk."""
-        image = pa.array([[0] * 18], type=pa.list_(pa.uint8()))
-        row = pa.StructArray.from_arrays(
-            [pa.array([1]), pa.array([[float(value)] * 16], type=pa.list_(pa.float32())),
-             image, image, image, pa.array(["fold the towel"])],
-            names=["id", "position", *("camera_" + key for key in CAMERAS), "task_prompt"],
-        )
         timestamp = self.now - 15 * MS
-        meta = {"timestamp": timestamp, "history_timestamps": [timestamp], "episode_number": 1,
-                "episode_attempt_id": "attempt", **extra}
-        for key in CAMERAS:
-            meta.update({f"camera_{key}.height": 2, f"camera_{key}.width": 3})
-        written = self.ring.write(row, meta)
-        context = self.session.prepare(1, meta, written.prompt, written.store, written.fields)
-        reply = self.model.handle(json.loads(json.dumps(context.wire)))
-        # Encoded the way the socket loop encodes it.
-        reply = json.loads(json.dumps(reply, default=json_default, allow_nan=False))
+        meta = {"timestamp": timestamp, "episode_number": 1, "episode_attempt_id": "attempt",
+                "state_parts": ["right", "left"], "state_part_sizes": [8, 8]}
+        written = self.ring.write(self.observation(timestamp, value), self.handshake.card.state_fields)
+        context = self.session.prepare(meta, written, self.now, params)
+        # Both ways through the encoding, as on the socket.
+        reply = self.model.handle(wire.unpack(wire.pack(context.wire)))
+        reply = wire.unpack(wire.pack(reply))
         chunk = self.session.complete(context, reply, self.now + latency_ms * MS)
         self.session.sent(chunk)
         return context, reply, chunk
 
     def executor_adopts(self, context, chunk, *, latency_ms=62):
         """Feed back the plan a real executor would publish for this chunk at 250 Hz."""
-        rows = np.asarray(chunk["positions"], dtype=np.float32)
-        times = np.asarray(chunk["metadata"]["row_timestamps_ns"], dtype=np.int64)
+        rows = np.asarray(chunk["actions"]["qpos"], dtype=np.float32)
+        times = np.asarray(chunk["timestamps_ns"], dtype=np.int64)
         received = context.sent_ns + latency_ms * MS
         start = received if times[0] == 0 else int(times[0])
         offsets = times - times[0]
@@ -285,8 +314,8 @@ class NodeWireTest(unittest.TestCase):
         positions = np.stack([np.interp(grid, offsets, column) for column in rows.T], axis=1)
         self.session.observe_receipts([{
             "chunk_id": context.request_id, "status": "adopted", "timestamp_ns": start,
-            "received_timestamp_ns": received,
-            "plan_timestamps_ns": (start + grid).tolist(), "plan_positions": positions.tolist(),
+            "received_timestamp_ns": received, "control_period_ns": 4 * MS,
+            "plan": (start + grid, {"qpos": positions.astype(np.float32)}),
         }])
         return start, positions
 
@@ -295,36 +324,37 @@ class NodeWireTest(unittest.TestCase):
         card = self.handshake.card
         self.assertEqual((card.name, card.action_hz, card.horizon), ("fastwam", 30, 32))
         self.assertTrue(card.wants_prior)
-        self.assertFalse(card.wants_timestamp)
-        self.assertEqual(card.origin_lag, 0)
-        self.assertEqual(card.params, ("denoising_steps", "rtc_ramp_steps", "rtc_ramp_rate"))
+        self.assertEqual((card.origin_lag, card.offset), (0, 0))
+        self.assertEqual(card.cameras, tuple("camera_" + key for key in CAMERAS))
+        self.assertEqual([param["name"] for param in card.raw["params"]],
+                         ["denoising_steps", "rtc_ramp_steps", "rtc_ramp_rate"])
         self.assertEqual(self.session.mode, "aligned")
+        self.assertTrue(self.session.gated)
         self.loop(rtc=False)
         self.assertFalse(self.handshake.card.wants_prior)
-        self.assertEqual(self.session.mode, "aligned")
+        self.assertFalse(self.session.gated)
 
     def test_the_executed_trajectory_reaches_the_sampler_as_the_prior(self):
         self.loop(rtc=True)
         # First chunk: a fresh start. No prior on the wire, nothing constrained.
-        context, reply, chunk = self.request(0.0, denoising_steps=6)
-        self.assertTrue(context.restart)
-        self.assertNotIn("prior", context.wire)
-        self.assertNotIn("t_ns", context.wire["obs"])
-        self.assertEqual(context.wire["params"], {"denoising_steps": 6})
-        self.assertEqual(np.shape(reply["actions"]), (32, 16))
+        first, reply, chunk = self.request(0.0, params={"denoising_steps": 6})
+        self.assertTrue(first.restart)
+        self.assertNotIn("prior", first.wire)
+        self.assertEqual(first.wire["params"], {"denoising_steps": 6})
+        self.assertEqual(reply["actions"]["qpos"].shape, (32, 16))
         self.assertEqual((self.policy.priors, self.policy.used_steps), ([{}], [6]))
-        start, executed = self.executor_adopts(context, chunk)
+        start, executed = self.executor_adopts(first, chunk)
 
         # Second chunk: the node times the takeover and sends what the arms are doing.
         self.now = start + 300 * MS
-        context, reply, chunk = self.request(0.09, rtc_ramp_rate=0)
+        context, reply, chunk = self.request(0.09, params={"rtc_ramp_rate": 0})
         self.assertFalse(context.restart)
-        prior = np.asarray(context.wire["prior"]["actions"], dtype=np.float32)
-        frozen = context.wire["prior"]["frozen"]
-        self.assertEqual(frozen, -(-(context.expected_ns - context.origin_ns) // STEP))
+        sent_prior, takeover = context.wire["prior"], context.takeover
+        prior, frozen = sent_prior["actions"]["qpos"], sent_prior["frozen"]
+        self.assertEqual(frozen, -(-(takeover.expected_ns - takeover.origin_ns) // STEP))
         self.assertEqual(frozen, 3)
-        # Row r of the prior is the executed trajectory at the observation time plus r intervals.
-        when = context.origin_ns - start + np.arange(len(prior)) * STEP
+        # Each prior row is the executed trajectory at the time the request gives for it.
+        when = context.observation_ns + np.asarray(sent_prior["dt_ns"]) - start
         expected = np.interp(when, np.arange(len(executed)) * 4 * MS, executed[:, 0])
         np.testing.assert_allclose(prior[:, 0], expected, atol=1e-5)
 
@@ -335,18 +365,10 @@ class NodeWireTest(unittest.TestCase):
         self.assertEqual(reply["debug"]["log"]["rtc"]["frozen_steps"], frozen)
         self.assertEqual(self.policy.used_steps[-1], 10)
 
-        # And the node hands the executor the whole chunk, on the observation's clock.
+        # And the node tells the executor which plan this chunk goes on from.
         meta = chunk["metadata"]
-        self.assertEqual(meta["row_timestamps_ns"][0], context.origin_ns)
-        self.assertTrue(meta["based_on_chunk_id"])
+        self.assertEqual(meta["prior_chunk_id"], first.request_id)
         self.assertFalse(meta["reset"])
-
-    def test_aligned_model_gets_no_prior_and_no_undeclared_setting(self):
-        self.loop(rtc=False)
-        context, reply, _ = self.request(0.0, rtc_ramp_steps=4, cutoff_hz=15)
-        self.assertNotIn("params", context.wire)
-        self.assertNotIn("prior", context.wire)
-        self.assertEqual(len(reply["actions"]), 32)
 
 
 if __name__ == "__main__":

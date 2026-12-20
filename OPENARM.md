@@ -154,7 +154,7 @@ state normalization, finite tensors, action shapes and unclipped action roundtri
 the training camera transforms, cached T5 prompt format, state normalization and
 absolute action decoding. No HTTP hop is used in the evaluation workspace.
 The backend returns the full `[32,16]` action sequence through `ModelSession`
-(policy socket protocol 3). In the handshake it sends its model card: 30 Hz
+(policy socket protocol 5). In the handshake it sends its model card: 30 Hz
 actions, horizon 32, the three cameras, current frame only, and the live settings
 it accepts per request. The evaluation caller, the policy node, owns pacing,
 windows, takeover timing, reset boundaries, chunk IDs and logs. Inputs arrive
@@ -182,7 +182,7 @@ python open_eval/policy_server.py \
   --checkpoint-file /path/to/step_100000.pt \
   --model-base-path /path/to/base-model-cache \
   --text-cache-dir /path/to/text_embeds \
-  --local-server --socket-path /dev/shm/fastwam-policy.socket \
+  --socket-path /dev/shm/fastwam-policy.socket \
   --denoising-steps 10
 ```
 
