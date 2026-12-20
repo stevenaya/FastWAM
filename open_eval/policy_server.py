@@ -60,7 +60,8 @@ PARTS = {"right": 8, "left": 8}
 
 class FastWAMBackend(Backend):
     def __init__(self, policy, *, warmup_sample=None, warmup_steps=0, rtc=None,
-                 rtc_mode="inpaint", rtc_max_guidance_weight=10.0, checkpoint=None):
+                 rtc_mode="inpaint", rtc_max_guidance_weight=10.0, checkpoint=None,
+                 action_hz=30.0):
         self.policy = policy
         self.camera_shapes = {
             "camera_" + meta["key"]: tuple(meta["raw_shape"][1:]) + (3,)
@@ -86,7 +87,7 @@ class FastWAMBackend(Backend):
                 state=StateSpec(parts=PARTS, fields=("qpos",)),
                 images=ImagesSpec(cameras=self.camera_fields),
             ),
-            action=ActionSpec(parts=PARTS, fields=("qpos",), hz=30, horizon=self.action_horizon),
+            action=ActionSpec(parts=PARTS, fields=("qpos",), hz=action_hz, horizon=self.action_horizon),
             checkpoint=None if checkpoint is None else str(checkpoint),
             params=params,
             # With executor RTC the caller sends the running trajectory as the prior.
@@ -178,7 +179,7 @@ def create_backend(args):
     return FastWAMBackend(policy, warmup_sample=args.warmup_sample,
                           warmup_steps=args.warmup_steps, rtc=rtc, rtc_mode=args.rtc_mode,
                           rtc_max_guidance_weight=args.rtc_max_guidance_weight,
-                          checkpoint=args.checkpoint_file)
+                          checkpoint=args.checkpoint_file, action_hz=args.action_hz)
 
 
 def parse_args(argv=None):
@@ -191,6 +192,8 @@ def parse_args(argv=None):
     parser.add_argument("--socket-path", default="/dev/shm/fastwam-policy.socket")
     parser.add_argument("--local-server", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--denoising-steps", type=int, default=10)
+    parser.add_argument("--action-hz", type=float, default=30.0,
+                        help="Rate of the action rows the checkpoint was trained to predict")
     parser.add_argument("--torch-num-threads", type=int, default=4)
     parser.add_argument("--compile-action-infer", action="store_true")
     parser.add_argument("--trt-engine-dir", type=Path,
