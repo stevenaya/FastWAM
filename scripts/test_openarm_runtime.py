@@ -292,7 +292,7 @@ class NodeWireTest(unittest.TestCase):
     def request(self, value, *, latency_ms=60, params=None):
         """One observation taken 15 ms ago: the node's context, the wire reply and the chunk."""
         timestamp = self.now - 15 * MS
-        meta = {"timestamp": timestamp, "episode_number": 1, "episode_attempt_id": "attempt",
+        meta = {"reference_timestamp_ns": timestamp, "episode_number": 1, "episode_attempt_id": "attempt",
                 "state_parts": ["right", "left"], "state_part_sizes": [8, 8]}
         written = self.ring.write(self.observation(timestamp, value), self.handshake.card.state_fields)
         context = self.session.prepare(meta, written, self.now, params)
