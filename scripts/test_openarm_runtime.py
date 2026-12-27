@@ -114,7 +114,7 @@ class BackendTest(unittest.TestCase):
         self.assertEqual(card["action"], {"fields": ["qpos"], "parts": parts, "horizon": 32, "hz": 30,
                                           "offset": 0, "dt_ns": None, "origin_lag": 0})
         self.assertEqual(card["observation"]["images"],
-                         {"cameras": ["camera_" + key for key in CAMERAS], "history_dt_ns": [0], "resize": {}})
+                         {"cameras": ["camera_" + key for key in CAMERAS], "history_dt_ns": [0], "prepare": {}})
         self.assertEqual(card["observation"]["state"],
                          {"fields": ["qpos"], "history_dt_ns": [0], "parts": parts})
         self.assertEqual(card["capabilities"], {"prior": False})
