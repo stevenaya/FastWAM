@@ -240,45 +240,6 @@ wheels = [
 ]
 
 [[package]]
-name = "dora-openarm-local-policy-server"
-version = "1.1.0"
-source = { editable = "../../../nodes/dora-openarm-local-policy-server" }
-dependencies = [
-    { name = "dora-rs" },
-    { name = "numpy" },
-    { name = "openarm-policy-runtime" },
-    { name = "pyarrow" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "dora-rs", specifier = ">=0.3.9" },
-    { name = "numpy" },
-    { name = "openarm-policy-runtime" },
-    { name = "pyarrow" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest", specifier = ">=8.1.1" },
-    { name = "ruff", specifier = "==0.14.11" },
-]
-
-[[package]]
-name = "dora-rs"
-version = "0.5.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pyarrow" },
-    { name = "pyyaml" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/f6/67/3b65873c34a2f668dcc698e3ed9571cfefe58f33cf1b4a1a06a5581f5ea6/dora_rs-0.5.0.tar.gz", hash = "sha256:3e0e41d31821d5c647c84072efb8ea358d38abfb09ea96de7628859a7754bdcd", size = 427224, upload-time = "2026-03-25T19:26:08.881Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/38/f4/ada8cb79d7e535aaddc32fbc326557105e00902c75a272bc3ecddda903dd/dora_rs-0.5.0-cp37-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:ab368789f72c2cfcd38f9871a0c7cafb8e9fb57d57f810672f71d9d43ffabe17", size = 17796791, upload-time = "2026-03-25T19:25:52.879Z" },
-    { url = "https://files.pythonhosted.org/packages/25/e1/1e629306ec502eb302e41ab4da718d11b9a528231ab27cce028591009711/dora_rs-0.5.0-cp37-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:85c172e083cb300fcc3b95c14a675680633c533d62c0cae65ee73b0a73cb61a5", size = 20993466, upload-time = "2026-03-25T19:26:06.713Z" },
-]
-
-[[package]]
 name = "einops"
 version = "0.8.1"
 source = { registry = "https://pypi.org/simple" }
@@ -385,10 +346,6 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-dora = [
-    { name = "dora-openarm-local-policy-server" },
-    { name = "dora-rs" },
-]
 trt = [
     { name = "onnx" },
     { name = "tensorrt-cu12" },
@@ -401,8 +358,6 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "dora-openarm-local-policy-server", marker = "extra == 'dora'", editable = "../../../nodes/dora-openarm-local-policy-server" },
-    { name = "dora-rs", marker = "extra == 'dora'", specifier = "==0.5.0" },
     { name = "fastwam", editable = "../" },
     { name = "onnx", marker = "extra == 'trt'", specifier = "==1.20.1" },
     { name = "openarm-policy-runtime", editable = "../../../packages/openarm-policy-runtime" },
@@ -413,7 +368,7 @@ requires-dist = [
     { name = "torchvision", specifier = "==0.22.1+cu128", index = "https://download.pytorch.org/whl/cu128" },
     { name = "uv", specifier = "==0.12.11" },
 ]
-provides-extras = ["dora", "trt"]
+provides-extras = ["trt"]
 
 [package.metadata.requires-dev]
 test = [{ name = "pytest", specifier = ">=8,<9" }]
@@ -923,18 +878,15 @@ name = "openarm-policy-runtime"
 version = "0.1.0"
 source = { editable = "../../../packages/openarm-policy-runtime" }
 dependencies = [
+    { name = "msgpack" },
     { name = "numpy" },
-    { name = "pyarrow" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "dora-rs", marker = "extra == 'dora'", specifier = "==0.5.0" },
-    { name = "dora-rs", marker = "extra == 'dora1'", specifier = "==1.0.1" },
+    { name = "msgpack" },
     { name = "numpy" },
-    { name = "pyarrow" },
 ]
-provides-extras = ["dora", "dora1"]
 
 [[package]]
 name = "packaging"

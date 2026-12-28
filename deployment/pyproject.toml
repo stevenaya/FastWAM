@@ -14,7 +14,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dora = ["dora-openarm-local-policy-server", "dora-rs==0.5.0"]
 trt = ["onnx==1.20.1", "tensorrt-cu12==10.15.1.29"]
 
 [dependency-groups]
@@ -32,7 +31,6 @@ explicit = true
 [tool.uv.sources]
 fastwam = { path = "..", editable = true }
 openarm-policy-runtime = { path = "../../../packages/openarm-policy-runtime", editable = true }
-dora-openarm-local-policy-server = { path = "../../../nodes/dora-openarm-local-policy-server", editable = true }
 torch = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
 torchcodec = { index = "pytorch-cu128" }

@@ -43,7 +43,7 @@ Accelerate/DeepSpeed. This is not a minimal inference-only dependency set.
 The legacy root `pyproject.toml` and training environment are unchanged.
 
 The server speaks the policy socket only; the model and Dora environments stay
-separate. The `dora` extra in `pyproject.toml` is no longer used by the server.
+separate.
 Setting up the robot driver, UI and dataflow remains the eval workspace's task;
 this model environment does not install hardware drivers or start a graph.
 
